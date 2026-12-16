@@ -10,7 +10,7 @@ IST = ZoneInfo('Asia/Kolkata')
 DRY_RUN = '--dry-run' in sys.argv
 VERBOSE = '--verbose' in sys.argv
 FORCE = '--force' in sys.argv  # run outside market hours (testing)
-MIN_SCORE = 75  # out of 95, incl. buyer-pressure points
+MIN_SCORE = 60  # out of 95; core filters are PDH break, 1-week volume, buyers
 MAX_SCORE = 95
 warnings.filterwarnings('ignore')
 logging.getLogger('yfinance').setLevel(logging.CRITICAL)
@@ -133,7 +133,7 @@ def buyer_pressure(sym, t15, today):
         if close_loc >= 0.8: pts += 7
         elif close_loc >= 0.65: pts += 4
         elif close_loc >= 0.5: pts += 2
-        return pts, f"buyer pressure proxy {up_share*100:.0f}% up-volume, close at {close_loc*100:.0f}% of range", (up_share >= 0.58 and close_loc >= 0.6)
+        return pts, f"buyer pressure proxy {up_share*100:.0f}% up-volume, close at {close_loc*100:.0f}% of range", ((up_share >= 0.58 and close_loc >= 0.6) or (up_share >= 0.55 and close_loc >= 0.7))
     except Exception:
         return 0, "buyer data unavailable", False
 
@@ -202,8 +202,9 @@ else:
             elif vol_ratio>=1.5: score+=10
             elif vol_ratio>1.0: score+=5
             else: continue
-            if not (w1>w2*1.05 and w2>w3*1.02): continue
-            score+=10
+            if w1>w2*1.05 and w2>w3*1.02: score+=10
+            elif w1>w2: score+=5
+            # rising weekly volume is a bonus, not a hard reject
             # VWAP rising
             typ=(t15['High']+t15['Low']+t15['Close'])/3; cv=((typ*t15['Volume']).cumsum()/t15['Volume'].cumsum())
             vwap_rising=float(cv.iloc[-1])>float(cv.iloc[-4]) if len(cv)>=4 else False
@@ -241,7 +242,7 @@ else:
             else: score+=1
             break_pct=(curr-pdh)/pdh*100
             if break_pct<=1.5: score+=2
-            else: continue
+            elif break_pct>3.0: continue  # too extended above PDH, chasing
             # Nifty already checked
             score+=3
             if score<MIN_SCORE:
@@ -278,7 +279,7 @@ else:
     else:
         for p in picks:
             # Stock
-            send_telegram(f"{p['Stock']} - BUY - {'A+' if p['Score']>=85 else 'A'} {p['Score']}/{MAX_SCORE}\nPDH break | Volume {p['VolWeek']}x last 1-week avg | {p['Buyer']} | OI {p['OI']}\nENTRY: {p['ENTRY']}\nSL: {p['SL']}\nTP1: {p['TP1']}\nTP2: {p['TP2']}\nTP3: {p['TP3']}")
+            send_telegram(f"{p['Stock']} - BUY - {'A+' if p['Score']>=80 else 'A'} {p['Score']}/{MAX_SCORE}\nPDH break | Volume {p['VolWeek']}x last 1-week avg | {p['Buyer']} | OI {p['OI']}\nENTRY: {p['ENTRY']}\nSL: {p['SL']}\nTP1: {p['TP1']}\nTP2: {p['TP2']}\nTP3: {p['TP3']}")
             # Stock Option - ATM CE (since bullish)
             try:
                 h={'User-Agent':'Mozilla/5.0'}; s=requests.Session(); s.get("https://www.nseindia.com",headers=h,timeout=5)
