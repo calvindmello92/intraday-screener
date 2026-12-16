@@ -1,4 +1,7 @@
 # screener.py - INDIAN MARKET ONLY: F&O stocks + stock options + Nifty options
+# Intraday setup: PDH breakout + retest, above VWAP, volume above the
+# last 1-week average, real buyers in control. Entry window 09:45-11:30 IST
+# (override with --anytime for testing).
 # Forex/crypto live in forex_crypto_screener.py - different market, different rules.
 # Entry / SL / TP output from Calvin's rules. Research tool, not advice.
 # Fixed 2026-12-16: realistic score threshold, IST dates, enough daily
@@ -10,8 +13,9 @@ IST = ZoneInfo('Asia/Kolkata')
 DRY_RUN = '--dry-run' in sys.argv
 VERBOSE = '--verbose' in sys.argv
 FORCE = '--force' in sys.argv  # run outside market hours (testing)
-MIN_SCORE = 60  # out of 95; core filters are PDH break, 1-week volume, buyers
-MAX_SCORE = 95
+ANYTIME = '--anytime' in sys.argv  # ignore the 09:45-11:30 entry window
+MIN_SCORE = 65  # out of 105; core filters are PDH break+retest, 1-week volume, buyers
+MAX_SCORE = 105
 warnings.filterwarnings('ignore')
 logging.getLogger('yfinance').setLevel(logging.CRITICAL)
 
@@ -151,6 +155,9 @@ if not _market_open and not FORCE:
     print(f"Market closed ({_now_ist:%a %H:%M} IST) - no scan. Use --force to test.")
     raise SystemExit(0)
 print(f"Scan at {_now_ist:%Y-%m-%d %H:%M} IST")
+if not ANYTIME and not (datetime.time(9, 45) <= _now_ist.time() <= datetime.time(11, 30)):
+    print("Outside the 09:45-11:30 IST entry window - no new intraday alerts. Use --anytime to test.")
+    raise SystemExit(0)
 # Dedupe: do not re-alert the same symbol/entry repeatedly every 30 minutes.
 import json as _json
 _state_file = os.environ.get("ALERT_STATE_FILE", "alerted.json")
@@ -211,6 +218,30 @@ else:
             if curr>vwap and vwap_rising: score+=10
             elif curr>vwap: score+=5
             else: continue
+            # PDH breakout + RETEST: after breaking PDH, price must come
+            # back to the level, hold it, and trigger back up. No retest,
+            # no alert - this stops chasing the first breakout candle.
+            _closes = [float(c) for c in t15['Close']]
+            _lows = [float(x) for x in t15['Low']]
+            _highs = [float(x) for x in t15['High']]
+            _break_idx = next((i for i, c in enumerate(_closes) if c > pdh), None)
+            _retest_low = None
+            _triggered = False
+            if _break_idx is not None:
+                for i in range(_break_idx + 1, len(_closes)):
+                    # retest bar: low comes back to PDH (within 0.3%) but
+                    # does not close back below it
+                    if _lows[i] <= pdh * 1.003 and _closes[i] > pdh:
+                        _retest_low = _lows[i]
+                        # trigger: a later close above the retest bar's high,
+                        # or the retest bar itself closes strong above PDH
+                        if i == len(_closes) - 1 or any(c > _highs[i] for c in _closes[i + 1:]):
+                            _triggered = True
+                        break
+            if _retest_low is None or not _triggered:
+                if VERBOSE: print(f"  {sym}: PDH breakout, waiting for retest")
+                continue
+            score += 10  # retest held and triggered
             # Real buyers: NSE buy/sell + delivery if available, else proxy.
             _buyer_pts, _buyer_label, _buyer_ok = buyer_pressure(sym, t15, today)
             if not _buyer_ok:
@@ -249,9 +280,9 @@ else:
                 if VERBOSE: print(f"  near miss {sym}: {score}/{MAX_SCORE} vol {vol_ratio:.2f}x OI {oi_chg}")
                 continue
             # ENTRY / SL / TP
-            entry=round(pdh*1.001,2)
-            if curr>entry: entry=round(curr,2)
-            sl=min(round(pdh*0.997,2),round(entry-(atr*0.5),2))
+            entry=round(curr,2)
+            # Stop below the retest low: if PDH is lost, the breakout failed.
+            sl=round(min(_retest_low, pdh) * 0.999, 2)
             if (entry-sl)/entry>0.012: sl=round(entry*0.988,2)
             risk=entry-sl
             if risk<=0: continue
@@ -279,7 +310,7 @@ else:
     else:
         for p in picks:
             # Stock
-            send_telegram(f"{p['Stock']} - BUY - {'A+' if p['Score']>=80 else 'A'} {p['Score']}/{MAX_SCORE}\nPDH break | Volume {p['VolWeek']}x last 1-week avg | {p['Buyer']} | OI {p['OI']}\nENTRY: {p['ENTRY']}\nSL: {p['SL']}\nTP1: {p['TP1']}\nTP2: {p['TP2']}\nTP3: {p['TP3']}")
+            send_telegram(f"{p['Stock']} - BUY - {'A+' if p['Score']>=88 else 'A'} {p['Score']}/{MAX_SCORE}\nPDH breakout + retest | Volume {p['VolWeek']}x last 1-week avg | {p['Buyer']} | OI {p['OI']}\nENTRY: {p['ENTRY']}\nSL: {p['SL']}\nTP1: {p['TP1']}\nTP2: {p['TP2']}\nTP3: {p['TP3']}")
             # Stock Option - ATM CE (since bullish)
             try:
                 h={'User-Agent':'Mozilla/5.0'}; s=requests.Session(); s.get("https://www.nseindia.com",headers=h,timeout=5)
