@@ -2,6 +2,8 @@
 # Intraday setup: PDH breakout + retest, above VWAP, volume above the
 # last 1-week average, real buyers in control. Entry window 09:45-11:30 IST
 # (override with --anytime for testing).
+# Data: Upstox public candles (no login) primary, Yahoo Finance fallback,
+# Google Finance price cross-check on final picks.
 # Forex/crypto live in forex_crypto_screener.py - different market, different rules.
 # Entry / SL / TP output from Calvin's rules. Research tool, not advice.
 # Fixed 2026-12-16: realistic score threshold, IST dates, enough daily
@@ -141,6 +143,98 @@ def buyer_pressure(sym, t15, today):
     except Exception:
         return 0, "buyer data unavailable", False
 
+
+# --- Free public data: Upstox public candles (no login) ---
+import gzip as _gzip
+import json as _json_mod
+import urllib.parse as _urlparse
+_UPSTOX_MAP = None
+
+def _upstox_map():
+    global _UPSTOX_MAP
+    if _UPSTOX_MAP is not None:
+        return _UPSTOX_MAP
+    cache = "upstox_nse_instruments.json"
+    try:
+        import os as _os, time as _time
+        if _os.path.exists(cache) and _time.time() - _os.path.getmtime(cache) < 7 * 86400:
+            _UPSTOX_MAP = _json_mod.load(open(cache))
+            return _UPSTOX_MAP
+    except Exception:
+        pass
+    try:
+        r = requests.get(
+            "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz",
+            timeout=30)
+        data = _json_mod.loads(_gzip.decompress(r.content))
+        _UPSTOX_MAP = {x["trading_symbol"]: x["instrument_key"] for x in data
+                       if x.get("segment") == "NSE_EQ" and x.get("trading_symbol")}
+        try:
+            _json_mod.dump(_UPSTOX_MAP, open(cache, "w"))
+        except Exception:
+            pass
+    except Exception:
+        _UPSTOX_MAP = {}
+    return _UPSTOX_MAP
+
+def _candles_df(candles):
+    if not candles:
+        return pd.DataFrame()
+    df = pd.DataFrame(candles, columns=["ts", "Open", "High", "Low", "Close", "Volume", "oi"])
+    df["ts"] = pd.to_datetime(df["ts"])
+    return df.set_index("ts").sort_index()[["Open", "High", "Low", "Close", "Volume"]].astype(float)
+
+def get_stock_data(sym):
+    """(daily_df, 15m_df, source). Upstox public first, Yahoo fallback."""
+    key = _upstox_map().get(sym)
+    if key:
+        try:
+            q = _urlparse.quote(key, safe="")
+            today = datetime.datetime.now(IST).date()
+            h = {"Accept": "application/json"}
+            daily = _candles_df(requests.get(
+                f"https://api.upstox.com/v2/historical-candle/{q}/day/{today}/"
+                f"{today - datetime.timedelta(days=100)}", headers=h, timeout=10
+            ).json()["data"]["candles"])
+            hist15 = _candles_df(requests.get(
+                f"https://api.upstox.com/v3/historical-candle/{q}/minutes/15/"
+                f"{today}/{today - datetime.timedelta(days=7)}", headers=h, timeout=10
+            ).json()["data"]["candles"])
+            intra15 = _candles_df(requests.get(
+                f"https://api.upstox.com/v3/historical-candle/intraday/{q}/minutes/15",
+                headers=h, timeout=10).json()["data"]["candles"])
+            mm = pd.concat([hist15, intra15])
+            mm = mm[~mm.index.duplicated(keep="last")].sort_index()
+            if not daily.empty and not intra15.empty:
+                # Append today's daily bar aggregated from intraday candles.
+                if daily.index[-1].date() < intra15.index[-1].date():
+                    today_bar = pd.DataFrame([{
+                        "Open": float(intra15["Open"].iloc[0]),
+                        "High": float(intra15["High"].max()),
+                        "Low": float(intra15["Low"].min()),
+                        "Close": float(intra15["Close"].iloc[-1]),
+                        "Volume": float(intra15["Volume"].sum()),
+                    }], index=[intra15.index[-1].normalize()])
+                    daily = pd.concat([daily, today_bar])
+                if len(daily) >= 25 and len(mm) >= 10:
+                    return daily, mm, "Upstox public"
+        except Exception:
+            pass
+    return (safe_dl(to_yahoo(sym), "3mo", "1d"),
+            safe_dl(to_yahoo(sym), "5d", "15m"), "Yahoo Finance")
+
+def google_finance_price(sym):
+    """Best-effort Google Finance cross-check. No official API exists and
+    the page is heavy/unreliable, so this never blocks a scan."""
+    try:
+        import re as _re
+        r = requests.get(f"https://www.google.com/finance/quote/{sym}:NSE",
+                         headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+        m = _re.findall(r"₹([\d,]+\.\d+)", r.text)
+        return float(m[0].replace(",", "")) if m else None
+    except Exception:
+        return None
+
 # --- MAIN STOCKS ---
 for _a in sys.argv:
     if _a.startswith('--symbols='):
@@ -175,7 +269,7 @@ else:
     picks=[]
     for sym in FO_LIST:
         try:
-            dd=safe_dl(to_yahoo(sym),"3mo","1d"); mm=safe_dl(to_yahoo(sym),"5d","15m")
+            dd,mm,_source=get_stock_data(sym)
             if dd.empty or mm.empty or len(dd)<25: continue
             prev=dd.iloc[-2]; pdh=float(prev['High']); prev_close=float(prev['Close'])
             dd['TR']=np.maximum(dd['High']-dd['Low'],np.maximum(abs(dd['High']-dd['Close'].shift(1)),abs(dd['Low']-dd['Close'].shift(1))))
@@ -287,7 +381,7 @@ else:
             risk=entry-sl
             if risk<=0: continue
             tp1=round(entry+risk*1.5,2); tp2=round(entry+risk*2.5,2); tp3=round(entry+risk*4,2)
-            picks.append({'Stock':sym,'ENTRY':entry,'SL':sl,'TP1':tp1,'TP2':tp2,'TP3':tp3,'Vol':round(vol_ratio,2),'Score':score,'OI':('n/a' if oi_chg is None else f'{oi_chg:.1f}%'),'Buyer':_buyer_label,'VolWeek':round(vol_ratio,2),'Curr':round(curr,2),'PDH':round(pdh,2)})
+            picks.append({'Stock':sym,'ENTRY':entry,'SL':sl,'TP1':tp1,'TP2':tp2,'TP3':tp3,'Vol':round(vol_ratio,2),'Score':score,'OI':('n/a' if oi_chg is None else f'{oi_chg:.1f}%'),'Buyer':_buyer_label,'VolWeek':round(vol_ratio,2),'Source':_source,'Curr':round(curr,2),'PDH':round(pdh,2)})
         except: continue
     picks=sorted(picks,key=lambda x: x['Vol'],reverse=True)[:2]
     _fresh=[]
@@ -309,8 +403,10 @@ else:
         send_telegram(f"NO TRADE TODAY - {datetime.datetime.now(IST).date()}\nNo pick scored {MIN_SCORE}/{MAX_SCORE} or more. Don't force trade.")
     else:
         for p in picks:
+            _gf = google_finance_price(p['Stock'])
+            _gf_line = f"\nGoogle Finance cross-check: ₹{_gf:,.2f}" if _gf else ""
             # Stock
-            send_telegram(f"{p['Stock']} - BUY - {'A+' if p['Score']>=88 else 'A'} {p['Score']}/{MAX_SCORE}\nPDH breakout + retest | Volume {p['VolWeek']}x last 1-week avg | {p['Buyer']} | OI {p['OI']}\nENTRY: {p['ENTRY']}\nSL: {p['SL']}\nTP1: {p['TP1']}\nTP2: {p['TP2']}\nTP3: {p['TP3']}")
+            send_telegram(f"{p['Stock']} - BUY - {'A+' if p['Score']>=88 else 'A'} {p['Score']}/{MAX_SCORE}\nPDH breakout + retest | Volume {p['VolWeek']}x last 1-week avg | {p['Buyer']} | OI {p['OI']}\nENTRY: {p['ENTRY']}\nSL: {p['SL']}\nTP1: {p['TP1']}\nTP2: {p['TP2']}\nTP3: {p['TP3']}{_gf_line}\nData: {p.get('Source','Yahoo Finance')}")
             # Stock Option - ATM CE (since bullish)
             try:
                 h={'User-Agent':'Mozilla/5.0'}; s=requests.Session(); s.get("https://www.nseindia.com",headers=h,timeout=5)

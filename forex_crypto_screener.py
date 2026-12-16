@@ -12,6 +12,8 @@
 #
 # Timeframes: daily trend (EMA50), 4H structure, 1H trigger.
 # Score out of 100, minimum 60, top 2 per asset class.
+# Data: OKX public candles for crypto and gold/silver, Yahoo Finance for
+# forex and other commodities. No account or API key needed.
 # Entry / SL / TP output from Calvin's rules. Research tool, not advice.
 #
 # Usage:
@@ -95,6 +97,42 @@ def safe_dl(t, p, i):
         return pd.DataFrame()
 
 
+
+def okx_candles(inst_id, bar, limit=300):
+    """OKX public candles (no key). Returns OHLCV DataFrame or empty."""
+    try:
+        r = requests.get("https://www.okx.com/api/v5/market/candles",
+                         params={"instId": inst_id, "bar": bar, "limit": limit},
+                         timeout=10)
+        data = r.json().get("data", [])
+        if not data:
+            return pd.DataFrame()
+        df = pd.DataFrame(data, columns=["ts", "Open", "High", "Low", "Close",
+                                         "Volume", "volCcy", "volCcyQuote", "confirm"])
+        df["ts"] = pd.to_datetime(df["ts"].astype(float), unit="ms", utc=True)
+        return (df.set_index("ts").sort_index()
+                [["Open", "High", "Low", "Close", "Volume"]].astype(float))
+    except Exception:
+        return pd.DataFrame()
+
+def get_market_data(ticker, label):
+    """(daily, 4h, 1h, source). OKX for crypto/gold/silver, Yahoo otherwise."""
+    okx_id = None
+    if label == "Crypto" and ticker.endswith("-USD"):
+        okx_id = ticker.replace("-USD", "-USDT")
+    elif ticker == "GC=F":
+        okx_id = "XAU-USDT-SWAP"
+    elif ticker == "SI=F":
+        okx_id = "XAG-USDT-SWAP"
+    if okx_id:
+        daily = okx_candles(okx_id, "1D", 100)
+        h4 = okx_candles(okx_id, "4H", 300)
+        h1 = okx_candles(okx_id, "1H", 300)
+        if not daily.empty and not h4.empty and not h1.empty:
+            return daily, h4, h1, "OKX public"
+    return (safe_dl(ticker, "3mo", "1d"), safe_dl(ticker, "60d", "4h"),
+            safe_dl(ticker, "14d", "1h"), "Yahoo Finance")
+
 def fmt(x):
     if abs(x) >= 100:
         return f"{x:.2f}"
@@ -145,9 +183,7 @@ def recent_headline(ticker):
 
 def evaluate(ticker, label):
     """Return the best-scoring setup dict for this instrument, or None."""
-    daily = safe_dl(ticker, "3mo", "1d")
-    h4 = safe_dl(ticker, "60d", "4h")
-    h1 = safe_dl(ticker, "14d", "1h")
+    daily, h4, h1, _source = get_market_data(ticker, label)
     if daily.empty or h4.empty or h1.empty or len(daily) < 55 or len(h4) < 60:
         return None
     curr = float(h1["Close"].iloc[-1])
