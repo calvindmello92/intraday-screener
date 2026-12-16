@@ -1,7 +1,9 @@
-# forex_crypto_screener.py - FOREX + CRYPTO SWING SCREENER
+# forex_crypto_screener.py - FOREX + CRYPTO + COMMODITY SWING SCREENER
 # Separate from screener.py (Indian F&O stocks + Nifty).
 #
-# Calvin's swing strategies, checked every 30 minutes:
+# Calvin's swing strategies, checked every 30 minutes.
+# Default alert mode is BOS + retest ONLY (Calvin's main strategy while
+# building consistency); pass --all-setups to alert on every strategy:
 #   1. Break of structure (BOS) + retest
 #   2. Trend pullback (to EMA / support-resistance, with a trigger)
 #   3. Break of pattern (range / flag / triangle-style consolidation break)
@@ -45,7 +47,7 @@ FOREX_LIST = [
     "AUDJPY=X","AUDCHF=X","AUDCAD=X","AUDNZD=X",
     "CADJPY=X","CADCHF=X","NZDJPY=X","NZDCHF=X","CHFJPY=X",
     "USDINR=X","USDSGD=X","USDHKD=X","USDMXN=X","USDZAR=X","USDTRY=X",
-    "USDPLN=X","USDSEK=X","USDNOK=X","USDDKK=X","GC=F","SI=F"  # gold / silver futures (spot tickers return no Yahoo data),
+    "USDPLN=X","USDSEK=X","USDNOK=X","USDDKK=X",
 ]
 CRYPTO_LIST = [
     "BTC-USD","ETH-USD","SOL-USD","XRP-USD","ADA-USD","DOGE-USD","BNB-USD",
@@ -54,7 +56,19 @@ CRYPTO_LIST = [
     "SHIB-USD","ATOM-USD","FIL-USD","ICP-USD","ETC-USD","XLM-USD","HBAR-USD",
     "VET-USD","MKR-USD",
 ]
-ASSETS = {"forex", "crypto"}
+COMMODITY_LIST = [
+    "GC=F", "SI=F", "CL=F", "BZ=F", "NG=F", "HG=F", "PL=F", "PA=F",
+    "ZC=F", "ZS=F", "ZW=F", "KC=F", "SB=F", "CC=F",
+]
+COMMODITY_NAMES = {
+    "GC=F": "Gold", "SI=F": "Silver", "CL=F": "WTI Crude Oil",
+    "BZ=F": "Brent Crude Oil", "NG=F": "Natural Gas", "HG=F": "Copper",
+    "PL=F": "Platinum", "PA=F": "Palladium", "ZC=F": "Corn",
+    "ZS=F": "Soybean", "ZW=F": "Wheat", "KC=F": "Coffee",
+    "SB=F": "Sugar", "CC=F": "Cocoa",
+}
+ASSETS = {"forex", "crypto", "commodity"}
+BOS_ONLY = "--all-setups" not in sys.argv
 
 
 def send_telegram(msg):
@@ -156,7 +170,7 @@ def evaluate(ticker, label):
             return
         sign = 1 if direction == "BUY" else -1
         setups.append({
-            "name": {"GC=F": "XAUUSD (gold)", "SI=F": "XAGUSD (silver)"}.get(
+            "name": COMMODITY_NAMES.get(
                 ticker, ticker.replace("=X", "").replace("-USD", "/USD")),
             "label": label, "kind": kind, "direction": direction,
             "score": int(min(score, 100)), "entry": entry, "sl": invalidation,
@@ -235,7 +249,7 @@ def evaluate(ticker, label):
         risk = abs(mid - float(last_h1["Low"] if direction == "BUY" else last_h1["High"]))
         if risk > 0:
             setups.append({
-                "name": {"GC=F": "XAUUSD (gold)", "SI=F": "XAGUSD (silver)"}.get(
+                "name": COMMODITY_NAMES.get(
                     ticker, ticker.replace("=X", "").replace("-USD", "/USD")),
                 "label": label, "kind": "Sudden news shock (wait for retest)",
                 "direction": direction, "score": 65, "entry": mid,
@@ -244,6 +258,8 @@ def evaluate(ticker, label):
                 "note": note, "trend": trend, "rsi": rsi_4h,
             })
 
+    if BOS_ONLY:
+        setups = [s for s in setups if s["kind"] == "BOS + retest"]
     setups = [s for s in setups if s["score"] >= MIN_SCORE]
     if not setups:
         if VERBOSE:
@@ -287,8 +303,8 @@ def forex_market_open(now_utc):
 
 
 def main():
-    assets = {"forex", "crypto"}
-    forex, crypto = list(FOREX_LIST), list(CRYPTO_LIST)
+    assets = {"forex", "crypto", "commodity"}
+    forex, crypto, commodity = list(FOREX_LIST), list(CRYPTO_LIST), list(COMMODITY_LIST)
     for a in sys.argv:
         if a.startswith("--assets="):
             assets = {x.strip().lower() for x in a.split("=", 1)[1].split(",") if x.strip()}
@@ -296,12 +312,16 @@ def main():
             forex = [x.strip().upper() for x in a.split("=", 1)[1].split(",") if x.strip()]
         elif a.startswith("--crypto-symbols="):
             crypto = [x.strip().upper() for x in a.split("=", 1)[1].split(",") if x.strip()]
+        elif a.startswith("--commodity-symbols="):
+            commodity = [x.strip().upper() for x in a.split("=", 1)[1].split(",") if x.strip()]
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
-    print(f"Forex/crypto swing scan {now_utc:%Y-%m-%d %H:%M} UTC")
-    if "forex" in assets and not forex_market_open(now_utc) and not FORCE:
-        print("Forex market closed (weekend) - skipping forex, crypto still scans.")
+    print(f"Forex/crypto/commodity swing scan {now_utc:%Y-%m-%d %H:%M} UTC"
+          f" | {'BOS+retest only' if BOS_ONLY else 'all setups'}")
+    if not forex_market_open(now_utc) and not FORCE:
+        print("Forex/commodity markets closed (weekend) - crypto still scans.")
         assets.discard("forex")
+        assets.discard("commodity")
 
     # Dedupe repeat alerts across 30-minute runs.
     state_file = os.environ.get("ALERT_STATE_FILE", "fx_alerted.json")
@@ -320,6 +340,9 @@ def main():
     if "crypto" in assets:
         print(f"Scanning {len(crypto)} crypto pairs...")
         picks += scan_asset_class(crypto, "Crypto")
+    if "commodity" in assets:
+        print(f"Scanning {len(commodity)} commodities...")
+        picks += scan_asset_class(commodity, "Commodity")
 
     fresh = []
     for p in picks:
@@ -336,9 +359,10 @@ def main():
         pass
 
     if not fresh:
-        send_telegram("NO FOREX/CRYPTO SWING SETUP\n"
-                      "No BOS+retest, pullback, pattern break or news shock "
-                      f"scored {MIN_SCORE}/100 or more. Don't force trade.")
+        send_telegram("NO SWING SETUP\n"
+                      + ("No BOS + retest setup " if BOS_ONLY else
+                         "No BOS+retest, pullback, pattern break or news shock ")
+                      + f"scored {MIN_SCORE}/100 or more. Don't force trade.")
         return
     for p in fresh:
         send_telegram(line(p))
