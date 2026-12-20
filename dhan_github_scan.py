@@ -20,6 +20,18 @@ extension cap, ATR stop check, score >= 65. Observe shortlist
 Top pick gets Dhan option-chain ATM premium/SL/TP estimate, lot size,
 premium outlay and risk vs caps (premium <= Rs25,000, risk <= Rs3,000).
 
+Delay fix (5-minute fast trigger): the workflow cron fires every 5 min
+09:15-11:30 IST; this script decides full vs fast by minute + cache age.
+Full scan (all F&O, ~2 min) at 09:15/09:30 then every 15 min; it caches
+a shortlist state file (symbols, instrument info, daily bars/levels,
+prior picks, option expiry, fundamentals). The 5-min runs between full
+scans re-check ONLY those cached symbols with fresh intraday candles +
+quote + 20-level depth + option chain for the top picks (exact live
+premium), same evaluate() rules, so a retest trigger is caught within
+~5 min instead of up to 15. Fast runs never widen the universe; a name
+that was not near PDH/PDL at the last full scan waits for the next one.
+No token is generated outside the scan windows in either mode.
+
 Writes sanitized dhan_scan_result.json (no secrets/account/token) for
 the workflow to publish to the dhan-results branch. Telegram urgent
 alert optional. Research tool, not advice; Calvin controls execution.
@@ -52,6 +64,9 @@ MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master-detailed.csv"
 MASTER_CSV = os.environ.get("DHAN_MASTER_CSV", "dhan_scrip_master_detailed.csv")
 RESULT_FILE = os.environ.get("RESULT_FILE", "dhan_scan_result.json")
 ALERTED_FILE = os.environ.get("ALERTED_FILE", "dhan_alerted.json")
+STATE_FILE = os.environ.get("STATE_FILE", "dhan_state.json")
+CACHE_MAX_SYMBOLS = 20   # shortlist+picks carried into fast runs
+FULL_CACHE_AGE_MIN = 13  # cache older than this -> full scan, not fast
 ALIASES = {"PIDILIT": "PIDILITIND", "PEL": "PIRAMALFIN",
            "ICICIPRULI": "ICICILIFE", "LTIM": "LTM"}
 HOLIDAYS = {"2026-12-25", "2027-01-01", "2027-01-26"}
@@ -657,12 +672,15 @@ def evaluate(sym, daily, intra, quote, nifty_ch, now_ist, observe=False):
     return picks[0]
 
 
-def option_plan(client, info, pick):
-    """ATM premium entry/SL/TP estimate + caps from live Dhan chain."""
-    expiries = client.expirylist(info)
-    if not expiries:
-        raise DhanError("no expiries")
-    expiry = expiries[0]
+def option_plan(client, info, pick, expiry=None):
+    """ATM premium entry/SL/TP estimate + caps from live Dhan chain.
+    expiry may come from the fast-mode cache (still >= today) to skip
+    one 3s-paced expirylist call; the chain itself is always fresh."""
+    if not expiry or expiry < datetime.datetime.now(IST).date().isoformat():
+        expiries = client.expirylist(info)
+        if not expiries:
+            raise DhanError("no expiries")
+        expiry = expiries[0]
     data = client.optionchain(info, expiry)
     oc = data.get("oc") or {}
     spot = float(data.get("last_price") or pick["entry"])
@@ -745,6 +763,7 @@ def base_result(now_ist, status):
             "generated_at_ist": now_ist.isoformat(),
             "generated_at_dubai": now_ist.astimezone(DUBAI).isoformat(),
             "status": status, "session_ok": False, "profile": None,
+            "mode": None, "cache_age_sec": None, "symbols_cached": 0,
             "nifty": None, "shortlist": [], "picks": [],
             "best_setup": None, "alert_key": None,
             "telegram_sent": False, "error": None,
@@ -778,6 +797,7 @@ def scan(now_ist, observe):
     nifty_info = imap.get("NIFTY")
     nifty = None
     nifty_ch = 0.0
+    nifty_cache = None
     if nifty_info:
         nd = client.candles("historical", nifty_info, frm_d, to)
         ni = client.candles("intraday", nifty_info, frm_i, to, 15)
@@ -791,6 +811,9 @@ def scan(now_ist, observe):
                      "day_ch_pct": round(nifty_ch, 2),
                      "vwap": round(vwap([b for b in ni
                                          if b["ts"].date() == today]), 2)}
+            nifty_cache = {"info": nifty_info,
+                           "pdh": nifty["pdh"], "pdl": nifty["pdl"],
+                           "prev_close": nifty["prev_close"]}
     with ThreadPoolExecutor(max_workers=4) as pool:
         fetched = dict(pool.map(fetch, FO_LIST))
     ok = {s: v for s, v in fetched.items() if v}
@@ -808,14 +831,284 @@ def scan(now_ist, observe):
                     quotes[sym] = q
     except Exception:
         quotes = {}
-    results = []
+    results, near = [], []
     for sym, (info, daily, intra) in ok.items():
+        # Near-PDH/PDL shortlist is computed in BOTH modes: in entry mode
+        # it is the fast-mode cache universe (names close to triggering
+        # that are not picks yet), in observe mode it is the result.
+        watch = evaluate(sym, daily, intra, quotes.get(sym),
+                         nifty_ch, now_ist, observe=True)
+        if watch:
+            watch["_info"] = info
+            near.append(watch)
+        if observe:
+            continue
         pick = evaluate(sym, daily, intra, quotes.get(sym),
-                        nifty_ch, now_ist, observe=observe)
+                        nifty_ch, now_ist, observe=False)
         if pick:
             pick["_info"] = info
             results.append(pick)
-    return client, profile, nifty, results, len(ok)
+    if observe:
+        results = near
+    return client, profile, nifty, results, len(ok), near, ok, nifty_cache
+
+
+# ---- fast trigger mode: cached shortlist state -------------------------
+# State file lives only in the Actions cache (never published): symbols,
+# instrument info, compact daily bars (levels/ATR/volume context for
+# evaluate()), last watch/pick levels, option expiry, fundamentals.
+# No secrets/token/account data in it.
+
+def _compact_daily(daily):
+    return [[b["ts"].date().isoformat(), b["open"], b["high"], b["low"],
+             b["close"], b["volume"]] for b in daily[-35:]]
+
+
+def _expand_daily(rows):
+    return [{"ts": datetime.datetime.fromisoformat(r[0]).replace(tzinfo=IST),
+             "open": r[1], "high": r[2], "low": r[3], "close": r[4],
+             "volume": r[5]} for r in rows]
+
+
+def load_state():
+    try:
+        state = json.load(open(STATE_FILE))
+        if not isinstance(state, dict) or not state.get("symbols"):
+            return None
+        return state
+    except Exception:
+        return None
+
+
+def write_state(state):
+    try:
+        with open(STATE_FILE, "w") as fh:
+            json.dump(state, fh)
+    except Exception:
+        pass  # cache write failure must not break the scan/feed
+
+
+def state_age_min(state, now_ist):
+    try:
+        last = datetime.datetime.fromisoformat(state["last_full_at_ist"])
+        return (now_ist - last).total_seconds() / 60
+    except Exception:
+        return None
+
+
+def decide_mode(now_ist, state, force_full=False, force_fast=False):
+    """Full at 09:15/09:30 then every 15 min; fast on the 5-min runs
+    between. Minute + cache age, so GitHub cron lag cannot flip a
+    quarter-hour full scan into a fast one or vice versa."""
+    if force_full:
+        return "full"
+    if not state or state.get("date") != str(now_ist.date()) \
+            or not state.get("symbols"):
+        return "full"
+    if force_fast:
+        return "fast"
+    age = state_age_min(state, now_ist)
+    if age is None or age >= FULL_CACHE_AGE_MIN:
+        return "full"
+    if now_ist.minute % 15 < 5 and age >= 10:
+        return "full"  # quarter-hour slot (incl. a few min cron lag)
+    return "fast"
+
+
+def build_state(now_ist, near, picks, ok, nifty_cache):
+    """Cache universe = picks first, then near-PDH/PDL names by volume
+    pace, capped. ok: {sym: (info, daily, intra)} from the full scan."""
+    near_by = {r["symbol"]: r for r in near}
+    pick_by = {p["symbol"]: p for p in picks}
+    ordered = [p["symbol"] for p in picks] + [
+        r["symbol"] for r in sorted(near, key=lambda r: -r["vol_ratio"])
+        if r["symbol"] not in pick_by]
+    symbols = []
+    for sym in ordered[:CACHE_MAX_SYMBOLS]:
+        if sym not in ok:
+            continue
+        info, daily, _intra = ok[sym]
+        watch = near_by.get(sym) or {}
+        pick = pick_by.get(sym)
+        symbols.append({
+            "symbol": sym, "info": info, "daily": _compact_daily(daily),
+            "levels": {k: watch.get(k) for k in
+                       ("pdh", "pdl", "vwap", "vol_ratio", "watch", "curr")},
+            "pick": ({k: pick.get(k) for k in
+                      ("direction", "variant", "entry", "sl", "tp1", "tp2",
+                       "score", "level")} if pick else None),
+            "expiry": ((pick.get("option") or {}).get("expiry")
+                       if pick else None),
+            "fundamentals": pick.get("fundamentals") if pick else None})
+    return {"schema_version": 1, "date": str(now_ist.date()),
+            "last_full_at_ist": now_ist.isoformat(),
+            "updated_at_ist": now_ist.isoformat(), "mode": "full",
+            "nifty": nifty_cache, "symbols": symbols}
+
+
+def enrich_shortlist(client, near_sorted):
+    top = near_sorted[:10]
+    depth = client.depth20_snapshot(
+        {r["symbol"]: r["_info"] for r in top if r.get("_info")})
+    for r in top:
+        if r["symbol"] in depth:
+            r["depth20"] = depth[r["symbol"]]
+    return [{k: v for k, v in r.items() if not k.startswith("_")}
+            for r in top]
+
+
+def enrich_picks(client, results_sorted, expiry_by=None):
+    """Top-5 picks + depth20 + fresh option chain (exact premium)."""
+    picks = []
+    top = results_sorted[:5]
+    depth = client.depth20_snapshot(
+        {p["symbol"]: p["_info"] for p in top if p.get("_info")})
+    for pick in top:
+        info = pick.pop("_info")
+        if pick["symbol"] in depth:
+            pick["depth20"] = depth[pick["symbol"]]
+            imb = depth[pick["symbol"]].get("imbalance")
+            if imb is not None:
+                pick["checks"]["depth20_aligned"] = bool(
+                    imb > 0.15 if pick["direction"].endswith("CE")
+                    else imb < -0.15)
+        try:
+            pick["option"] = option_plan(
+                client, info, pick,
+                expiry=(expiry_by or {}).get(pick["symbol"]))
+        except Exception as exc:
+            pick["option"] = {"within_caps": False, "error": sanitize(exc)}
+        picks.append(pick)
+    return picks
+
+
+def finalize_best(client, result, picks, now_ist, fund_by=None,
+                  info_by=None):
+    """Best = first within-caps pick; fundamentals (cached in fast mode,
+    they do not change intraday) + stable alert_key + deduped Telegram.
+    alert_key drops the entry price so 5-min refreshes of the same setup
+    do not re-alert; entry/premium still update in best_setup."""
+    best = next((p for p in picks
+                 if (p.get("option") or {}).get("within_caps")), None)
+    if not best:
+        return None
+    cached_fund = (fund_by or {}).get(best["symbol"])
+    if cached_fund:
+        best["fundamentals"] = cached_fund
+    else:
+        try:
+            info = (info_by or {}).get(best["symbol"]) or \
+                instrument_map().get(ALIASES.get(best["symbol"],
+                                                 best["symbol"]))
+            if info and info["segment"] == "NSE_EQ":
+                best["fundamentals"] = client.company_info(info)
+        except Exception:
+            pass  # fundamentals are context, never block the alert
+    result["status"] = "setup"
+    result["best_setup"] = best
+    result["alert_key"] = (f"{now_ist.date()}:{best['symbol']}:"
+                           f"{best['direction']}:{best['variant']}")
+    result["telegram_sent"] = maybe_telegram(best, now_ist)
+    return best
+
+
+def fast_scan(now_ist, observe, state):
+    """Re-check cached symbols only: fresh 15m intraday candles (forming
+    bar included, same evaluate() rules) + quote; daily context, expiry
+    and fundamentals from cache. No scrip-master parse, no universe scan."""
+    client = DhanClient()
+    profile = client.profile_sanitized()
+    if str(profile.get("dataPlan", "")).lower() != "active":
+        raise DhanError("Dhan dataPlan not Active")
+    today = now_ist.date()
+    frm_i = str(today - datetime.timedelta(days=8))
+    to = str(today + datetime.timedelta(days=1))
+    entries = {e["symbol"]: e for e in state["symbols"]}
+    nifty, nifty_ch = None, 0.0
+    nc = state.get("nifty") or {}
+    if nc.get("info") and nc.get("prev_close"):
+        ni = client.candles("intraday", nc["info"], frm_i, to, 15)
+        if ni:
+            curr = ni[-1]["close"]
+            nifty_ch = (curr - nc["prev_close"]) / nc["prev_close"] * 100
+            nifty = {"curr": round(curr, 2), "pdh": nc.get("pdh"),
+                     "pdl": nc.get("pdl"), "prev_close": nc["prev_close"],
+                     "day_ch_pct": round(nifty_ch, 2),
+                     "vwap": round(vwap([b for b in ni
+                                         if b["ts"].date() == today]), 2)}
+
+    def fetch(sym):
+        info = entries[sym]["info"]
+        try:
+            intra = client.candles("intraday", info, frm_i, to, 15)
+            return sym, (info, _expand_daily(entries[sym]["daily"]), intra)
+        except Exception:
+            return sym, None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        fetched = dict(pool.map(fetch, list(entries)))
+    ok = {s: v for s, v in fetched.items() if v}
+    if not ok:
+        raise DhanError("fast scan: no cached symbols fetched")
+    quotes = {}
+    try:
+        mapping, id2sym = {}, {}
+        for sym, (info, _, _) in ok.items():
+            mapping.setdefault(info["segment"],
+                               []).append(info["security_id"])
+            id2sym[(info["segment"], info["security_id"])] = sym
+        out = client.quote_batch(mapping)
+        for seg, rows in (out.get("data") or {}).items():
+            for sid, q in rows.items():
+                sym = id2sym.get((seg, int(sid)))
+                if sym:
+                    quotes[sym] = q
+    except Exception:
+        quotes = {}
+    results, near = [], []
+    for sym, (info, daily, intra) in ok.items():
+        watch = evaluate(sym, daily, intra, quotes.get(sym),
+                         nifty_ch, now_ist, observe=True)
+        if watch:
+            watch["_info"] = info
+            near.append(watch)
+        if observe:
+            continue
+        pick = evaluate(sym, daily, intra, quotes.get(sym),
+                        nifty_ch, now_ist, observe=False)
+        if pick:
+            pick["_info"] = info
+            results.append(pick)
+    if observe:
+        results = near
+    return client, profile, nifty, results, len(ok), near, ok, entries
+
+
+def refresh_state(now_ist, state, near, picks):
+    """Fast run updates cached levels/picks/expiry/fundamentals in place;
+    last_full_at_ist is untouched so cache-age mode logic still works.
+    The symbol universe is NOT shrunk by a fast run."""
+    near_by = {r["symbol"]: r for r in near}
+    pick_by = {p["symbol"]: p for p in picks}
+    for entry in state["symbols"]:
+        sym = entry["symbol"]
+        if sym in near_by:
+            entry["levels"] = {k: near_by[sym].get(k) for k in
+                               ("pdh", "pdl", "vwap", "vol_ratio",
+                                "watch", "curr")}
+        if sym in pick_by:
+            pick = pick_by[sym]
+            entry["pick"] = {k: pick.get(k) for k in
+                             ("direction", "variant", "entry", "sl",
+                              "tp1", "tp2", "score", "level")}
+            expiry = (pick.get("option") or {}).get("expiry")
+            if expiry:
+                entry["expiry"] = expiry
+            if pick.get("fundamentals"):
+                entry["fundamentals"] = pick["fundamentals"]
+    state["updated_at_ist"] = now_ist.isoformat()
+    state["mode"] = "fast"
+    write_state(state)
 
 
 def main(argv=None):
@@ -825,6 +1118,10 @@ def main(argv=None):
                     help="run outside market hours (generates token!)")
     ap.add_argument("--observe", action="store_true",
                     help="force observe/shortlist mode")
+    ap.add_argument("--full", action="store_true",
+                    help="force full-universe scan")
+    ap.add_argument("--fast", action="store_true",
+                    help="force cached-shortlist fast scan (full if no cache)")
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args(argv)
     if args.self_test:
@@ -837,7 +1134,9 @@ def main(argv=None):
         now_ist.date().isoformat() not in HOLIDAYS
     observe = args.observe or (market_day
                                and datetime.time(9, 15) <= t < datetime.time(9, 45))
-    entry_window = market_day and datetime.time(9, 45) <= t <= datetime.time(11, 30)
+    # < 11:31 so a cron run starting in the 11:30 minute still counts as
+    # the 11:30 scan; nothing generates a token from 11:31 on.
+    entry_window = market_day and datetime.time(9, 45) <= t < datetime.time(11, 31)
     if not args.force and not (observe or entry_window):
         # Do NOT generate a token outside scan windows: it would
         # invalidate the Muse Dhan token for nothing.
@@ -846,65 +1145,57 @@ def main(argv=None):
         write_result(result)
         print(f"{result['status']} {now_ist:%a %H:%M} IST, no token generated")
         return 0
+    state = load_state()
+    mode = decide_mode(now_ist, state,
+                       force_full=args.full or args.force,
+                       force_fast=args.fast)
     result = base_result(now_ist, "observe" if observe else "no_setup")
+    result["mode"] = mode
+    if mode == "fast" and state:
+        age = state_age_min(state, now_ist)
+        result["cache_age_sec"] = round(age * 60) if age is not None else None
+        result["symbols_cached"] = len(state.get("symbols") or [])
     try:
-        client, profile, nifty, results, ok_count = scan(now_ist, observe)
+        if mode == "fast":
+            (client, profile, nifty, results, ok_count, near, ok,
+             entries) = fast_scan(now_ist, observe, state)
+            expiry_by = {s: e.get("expiry") for s, e in entries.items()}
+            fund_by = {s: e.get("fundamentals")
+                       for s, e in entries.items()}
+            info_by = {s: e.get("info") for s, e in entries.items()}
+        else:
+            (client, profile, nifty, results, ok_count, near, ok,
+             nifty_cache) = scan(now_ist, observe)
+            expiry_by = fund_by = info_by = None
         result.update({"session_ok": True, "profile": profile,
                        "nifty": nifty, "symbols_scanned": ok_count,
                        "symbols_total": len(FO_LIST)})
+        near_sorted = sorted(near, key=lambda r: -r["vol_ratio"])
         if observe:
-            results.sort(key=lambda r: -r["vol_ratio"])
-            top = results[:10]
-            depth = client.depth20_snapshot(
-                {r["symbol"]: r["_info"] for r in top if r.get("_info")})
-            for r in top:
-                if r["symbol"] in depth:
-                    r["depth20"] = depth[r["symbol"]]
-            result["shortlist"] = [{k: v for k, v in r.items()
-                                    if not k.startswith("_")} for r in top]
-            print(f"observe shortlist {len(result['shortlist'])} "
+            result["shortlist"] = enrich_shortlist(client, near_sorted)
+            picks = []
+            print(f"{mode} observe shortlist {len(result['shortlist'])} "
                   f"of {ok_count} scanned")
         else:
             results.sort(key=lambda p: (p["variant"] != "RETEST",
                                         -p["score"], -p["vol_ratio"]))
-            picks = []
-            top = results[:5]
-            depth = client.depth20_snapshot(
-                {p["symbol"]: p["_info"] for p in top if p.get("_info")})
-            for pick in top:
-                info = pick.pop("_info")
-                if pick["symbol"] in depth:
-                    pick["depth20"] = depth[pick["symbol"]]
-                    imb = depth[pick["symbol"]].get("imbalance")
-                    if imb is not None:
-                        pick["checks"]["depth20_aligned"] = bool(
-                            imb > 0.15 if pick["direction"].endswith("CE")
-                            else imb < -0.15)
-                try:
-                    pick["option"] = option_plan(client, info, pick)
-                except Exception as exc:
-                    pick["option"] = {"within_caps": False,
-                                      "error": sanitize(exc)}
-                picks.append(pick)
+            picks = enrich_picks(client, results, expiry_by=expiry_by)
             result["picks"] = picks
-            best = next((p for p in picks
-                         if (p.get("option") or {}).get("within_caps")), None)
-            if best:
-                try:
-                    best_info = instrument_map().get(
-                        ALIASES.get(best["symbol"], best["symbol"]))
-                    if best_info and best_info["segment"] == "NSE_EQ":
-                        best["fundamentals"] = client.company_info(best_info)
-                except Exception:
-                    pass  # fundamentals are context, never block the alert
-                result["status"] = "setup"
-                result["best_setup"] = best
-                result["alert_key"] = (
-                    f"{now_ist.date()}:{best['symbol']}:{best['direction']}:"
-                    f"{best['variant']}:{best['entry']}")
-                result["telegram_sent"] = maybe_telegram(best, now_ist)
-            print(f"scanned {ok_count}, picks {len(picks)}, "
+            # Near names ride along in the feed too (schema-compatible
+            # extra content in the existing shortlist field).
+            result["shortlist"] = [
+                {k: v for k, v in r.items() if not k.startswith("_")}
+                for r in near_sorted[:10]]
+            finalize_best(client, result, picks, now_ist,
+                          fund_by=fund_by, info_by=info_by)
+            print(f"{mode} scanned {ok_count}, picks {len(picks)}, "
                   f"status {result['status']}")
+        if mode == "full":
+            new_state = build_state(now_ist, near, picks, ok, nifty_cache)
+            write_state(new_state)
+            result["symbols_cached"] = len(new_state["symbols"])
+        else:
+            refresh_state(now_ist, state, near, picks)
     except Exception as exc:
         result.update({"status": "error", "error": sanitize(exc)})
         print(f"error: {result['error']}")
@@ -914,6 +1205,7 @@ def main(argv=None):
     return 0
 
 
+
 def maybe_telegram(best, now_ist):
     try:
         state = json.load(open(ALERTED_FILE))
@@ -921,8 +1213,9 @@ def maybe_telegram(best, now_ist):
             state = {"date": str(now_ist.date()), "keys": []}
     except Exception:
         state = {"date": str(now_ist.date()), "keys": []}
-    key = (f"{best['symbol']}:{best['direction']}:{best['variant']}:"
-           f"{best['entry']}")
+    # Stable per setup per day (no entry price): fast 5-min refreshes of
+    # the same setup update the feed premium without re-alerting.
+    key = f"{best['symbol']}:{best['direction']}:{best['variant']}"
     if key in state["keys"]:
         return False
     opt = best.get("option") or {}
@@ -1007,8 +1300,56 @@ def self_test():
     r = base_result(now, "no_setup")
     blob = json.dumps(r)
     assert "accessToken" not in blob and "DHAN_PIN" not in blob
+    assert r["mode"] is None and r["shortlist"] == [] and r["picks"] == []
+    # Fast-mode decision: full 09:15/09:30/quarter hours, fast between,
+    # stale/missing/yesterday cache -> full, cron-lag quarter -> full.
+    def at(hh, mm):
+        return datetime.datetime(2026, 12, 21, hh, mm, tzinfo=IST)
+    def state_at(hh, mm):
+        return {"date": "2026-12-21", "symbols": [{"symbol": "TEST"}],
+                "last_full_at_ist": at(hh, mm).isoformat()}
+    assert decide_mode(at(9, 15), None) == "full"
+    assert decide_mode(at(9, 20), state_at(9, 15)) == "fast"
+    assert decide_mode(at(9, 25), state_at(9, 15)) == "fast"
+    assert decide_mode(at(9, 30), state_at(9, 15)) == "full"
+    assert decide_mode(at(9, 35), state_at(9, 30)) == "fast"
+    assert decide_mode(at(9, 45), state_at(9, 30)) == "full"
+    assert decide_mode(at(9, 50), state_at(9, 45)) == "fast"
+    assert decide_mode(at(9, 55), state_at(9, 45)) == "fast"
+    assert decide_mode(at(10, 0), state_at(9, 45)) == "full"
+    assert decide_mode(at(10, 2), state_at(9, 45)) == "full"   # cron lag
+    assert decide_mode(at(10, 0), state_at(9, 48)) == "full"   # lagged full
+    assert decide_mode(at(10, 7), state_at(9, 45)) == "full"   # missed runs
+    assert decide_mode(at(11, 25), state_at(11, 15)) == "fast"
+    assert decide_mode(at(11, 30), state_at(11, 15)) == "full"
+    stale = state_at(9, 15)
+    stale["date"] = "2026-12-18"
+    assert decide_mode(at(9, 20), stale) == "full"
+    assert decide_mode(at(9, 20), state_at(9, 15), force_full=True) == "full"
+    # State round-trip: cached daily bars still drive evaluate() to the
+    # same pick; state carries levels/expiry, no secrets.
+    info = {"security_id": 1, "segment": "NSE_EQ", "instrument": "EQUITY",
+            "lot": 100}
+    ok_map = {"TEST": (info, daily, intra)}
+    near = [dict(obs, _info=info)]
+    pick_cached = dict(pick, _info=info,
+                       option={"expiry": "2026-12-31", "within_caps": True},
+                       fundamentals={"pe": 20})
+    st = build_state(now, near, [pick_cached], ok_map,
+                     {"info": info, "prev_close": 100, "pdh": 101,
+                      "pdl": 99})
+    assert st["symbols"][0]["expiry"] == "2026-12-31"
+    assert st["symbols"][0]["levels"]["pdh"] == 105
+    assert "DHAN_PIN" not in json.dumps(st)
+    daily_rt = _expand_daily(st["symbols"][0]["daily"])
+    pick_rt = evaluate("TEST", daily_rt, intra,
+                       {"buy_quantity": 700, "sell_quantity": 300},
+                       0.4, now)
+    assert pick_rt and pick_rt["direction"] == "BUY CE", pick_rt
+    assert pick_rt["sl"] == pick["sl"] and pick_rt["score"] == pick["score"]
     print("self-test PASS: TOTP vector, sanitize, CE/PE retest, "
-          "regime block, volume gate, observe, result shape; "
+          "regime block, volume gate, observe, result shape, "
+          "full/fast mode decision, state round-trip; "
           f"universe {len(FO_LIST)}")
     return 0
 
