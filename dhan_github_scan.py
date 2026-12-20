@@ -356,9 +356,11 @@ def _depth20_ws(token, client_id, wanted, timeout):
         head, buf = buf.split(b"\r\n\r\n", 1)
         if b" 101" not in head.split(b"\r\n")[0]:
             raise DhanError("depth ws handshake refused")
+        # Official docs (docs.dhanhq.co 20-level depth): RequestCode 23,
+        # SecurityId as string, disconnect feed = 11 (unsubscribe = 25).
         sub = {"RequestCode": 23, "InstrumentCount": len(wanted),
                "InstrumentList": [{"ExchangeSegment": "NSE_EQ",
-                                   "SecurityId": sid} for sid in wanted]}
+                                   "SecurityId": str(sid)} for sid in wanted]}
         _ws_send(sock, 0x1, json.dumps(sub).encode())
         sides = {}
         deadline = time.monotonic() + timeout
@@ -422,7 +424,7 @@ def _depth20_ws(token, client_id, wanted, timeout):
                                 msg["levels"]
                         data = data[msg["consumed"]:]
         try:
-            _ws_send(sock, 0x1, json.dumps({"RequestCode": 12}).encode())
+            _ws_send(sock, 0x1, json.dumps({"RequestCode": 11}).encode())
             _ws_send(sock, 0x8, b"")
         except Exception:
             pass
