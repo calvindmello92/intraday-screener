@@ -1,4 +1,4 @@
-# Capital.com forex scan — copy this file to .github/workflows/capital-forex.yml
+# Capital.com forex/crypto/commodity scan — copy this file to .github/workflows/capital-forex.yml
 # in calvindmello92/intraday-screener, and capital_forex_scan.py to repo root.
 # Secrets stay in GitHub Secrets; nothing secret is in this file.
 #
@@ -13,8 +13,9 @@ name: Capital Forex Scan
 
 on:
   schedule:
-    # Every 15 minutes, Mon-Fri (UTC). Script also exits silently Sat/Sun.
-    - cron: "*/15 * * * 1-5"
+    # Every 15 minutes, every day (UTC). Weekends/holidays the script
+    # scans crypto only (forex/commodities closed); weekdays all classes.
+    - cron: "*/15 * * * *"
   workflow_dispatch: {}   # manual "Run workflow" test button
 
 # Needed to push the capital-results branch. Also set repo
