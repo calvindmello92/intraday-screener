@@ -1,6 +1,14 @@
 # Capital.com forex scan — copy this file to .github/workflows/capital-forex.yml
 # in calvindmello92/intraday-screener, and capital_forex_scan.py to repo root.
 # Secrets stay in GitHub Secrets; nothing secret is in this file.
+#
+# Results feed: every run force-updates ONE commit on the dedicated
+# `capital-results` branch containing only capital_scan_result.json
+# (sanitized: timestamps, per-pair bid/ask/spread/RSI/verdict, best
+# setup; no secrets/account). Kai reads it in Muse chat from:
+# https://raw.githubusercontent.com/calvindmello92/intraday-screener/capital-results/capital_scan_result.json
+# Main branch history stays clean. NOTE: repo is public, so the result
+# JSON (pair prices/setups) is public too — never put secrets in it.
 name: Capital Forex Scan
 
 on:
@@ -9,8 +17,10 @@ on:
     - cron: "*/15 * * * 1-5"
   workflow_dispatch: {}   # manual "Run workflow" test button
 
+# Needed to push the capital-results branch. Also set repo
+# Settings -> Actions -> General -> Workflow permissions -> Read and write.
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: capital-forex-scan
@@ -45,4 +55,24 @@ jobs:
           CAPITAL_ENV: live
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RESULT_FILE: capital_scan_result.json
         run: python capital_forex_scan.py
+
+      # Publish sanitized result even if the scan step failed (the script
+      # writes status=error JSON before exiting), so Kai can see the
+      # failure in chat instead of guessing from a stale feed.
+      - name: Publish result to capital-results branch
+        if: always() && hashFiles('capital_scan_result.json') != ''
+        run: |
+          set -euo pipefail
+          cp capital_scan_result.json /tmp/capital_scan_result.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Fresh orphan branch each run: single commit, force-updated,
+          # so the feed never accumulates history or touches main.
+          git switch --orphan capital-results-publish
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          cp /tmp/capital_scan_result.json capital_scan_result.json
+          git add capital_scan_result.json
+          git commit -m "Capital scan result [skip ci]"
+          git push origin HEAD:capital-results --force
