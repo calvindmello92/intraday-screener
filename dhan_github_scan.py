@@ -1,0 +1,782 @@
+#!/usr/bin/env python3
+"""Dhan Indian F&O intraday scan for GitHub Actions. Read-only, no orders.
+
+Auth: generates a fresh Dhan access token each run from GitHub Secrets
+DHAN_CLIENT_ID + DHAN_PIN + DHAN_TOTP_SECRET (RFC 6238 TOTP), so Calvin
+never pastes a 24h token daily and needs no computer. Secrets/token are
+never printed, logged or written to the result file.
+
+WARNING: generating a token here invalidates the token connected inside
+Muse. Once this runs, the GitHub results feed is the primary Dhan source
+and Kai reads it in chat; the Muse Dhan connector becomes fallback only
+after Calvin reconnects a fresh token there.
+
+Scan (simplified core of Calvin's screener.py, stdlib only):
+CE = PDH breakout + retest above VWAP, buyers in control;
+PE = PDL breakdown + retest below VWAP, sellers in control.
+Volume pace above last-1-week average, Nifty regime block, gap rules,
+extension cap, ATR stop check, score >= 65. Observe shortlist
+09:15-09:45 IST (no entry), entry window 09:45-11:30 IST.
+Top pick gets Dhan option-chain ATM premium/SL/TP estimate, lot size,
+premium outlay and risk vs caps (premium <= Rs25,000, risk <= Rs3,000).
+
+Writes sanitized dhan_scan_result.json (no secrets/account/token) for
+the workflow to publish to the dhan-results branch. Telegram urgent
+alert optional. Research tool, not advice; Calvin controls execution.
+"""
+import argparse
+import base64
+import csv
+import datetime
+import hashlib
+import hmac
+import json
+import os
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
+DUBAI = ZoneInfo("Asia/Dubai")
+AUTH_URL = "https://auth.dhan.co/app/generateAccessToken"
+BASE = "https://api.dhan.co/v2"
+MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master-detailed.csv"
+MASTER_CSV = os.environ.get("DHAN_MASTER_CSV", "dhan_scrip_master_detailed.csv")
+RESULT_FILE = os.environ.get("RESULT_FILE", "dhan_scan_result.json")
+ALERTED_FILE = os.environ.get("ALERTED_FILE", "dhan_alerted.json")
+ALIASES = {"PIDILIT": "PIDILITIND", "PEL": "PIRAMALFIN",
+           "ICICIPRULI": "ICICILIFE", "LTIM": "LTM"}
+HOLIDAYS = {"2026-12-25", "2027-01-01", "2027-01-26"}
+MIN_SCORE = 65
+PREMIUM_CAP = 25000
+RISK_CAP = 3000
+
+FO_LIST = ["360ONE","ABB","ABCAPITAL","ABFRL","ACC","ACUTAAS","ADANIENSOL","ADANIENT","ADANIGREEN","ADANIPORTS","ADANIPOWER","ALKEM","AMBUJACEM","ANGELONE","APARINDS","APLAPOLLO","APOLLOHOSP","APOLLOTYRE","ASHOKLEY","ASIANPAINT","ASTRAL","ATGL","AUROPHARMA","AUBANK","AXISBANK","BAJAJ-AUTO","BAJFINANCE","BAJAJFINSV","BALKRISIND","BANDHANBNK","BANKBARODA","BATAINDIA","BEL","BERGEPAINT","BHARATFORG","BHARTIARTL","BHEL","BIOCON","BLUESTARCO","BOSCHLTD","BPCL","BRITANNIA","BSE","CAMS","CANBK","CDSL","CGPOWER","CHAMBLFERT","CHOLAFIN","CIPLA","COALINDIA","COFORGE","COLPAL","CONCOR","COROMANDEL","CROMPTON","CUMMINSIND","CYIENT","DABUR","DALBHARAT","DEEPAKNTR","DELHIVERY","DIVISLAB","DIXON","DLF","DMART","DRREDDY","EICHERMOT","ETERNAL","EXIDEIND","FEDERALBNK","FORTIS","GAIL","GLENMARK","GMRAIRPORT","GODREJCP","GODREJPROP","GRANULES","GRASIM","HAL","HAVELLS","HCLTECH","HDFCAMC","HDFCBANK","HDFCLIFE","HEROMOTOCO","HINDALCO","HINDUNILVR","HINDZINC","HUDCO","ICICIBANK","ICICIGI","ICICIPRULI","IDEA","IDFCFIRSTB","IEX","IGL","IIFL","INDHOTEL","INDIAMART","INDIGO","INDUSINDBK","INDUSTOWER","INFY","IOC","IPCALAB","IRCTC","IRFC","ITC","JINDALSTEL","JIOFIN","JKCEMENT","JSWENERGY","JSWSTEEL","JUBLFOOD","KAYNES","KEI","KFINTECH","KOTAKBANK","KPITTECH","LALPATHLAB","LAURUSLABS","LICHSGFIN","LICI","LLOYDSME","LT","LTF","LTIM","LUPIN","M&M","M&MFIN","MANAPPURAM","MANKIND","MARICO","MARUTI","MASTEK","MAXHEALTH","MCX","MFSL","MGL","MOTHERSON","MPHASIS","MRF","MUTHOOTFIN","NATIONALUM","NAUKRI","NBCC","NCC","NESTLEIND","NHPC","NMDC","NTPC","OBEROIRLTY","OFSS","OIL","ONGC","PAGEIND","PATANJALI","PAYTM","PEL","PERSISTENT","PETRONET","PFC","PGEL","PHOENIXLTD","PIDILIT","PIIND","PNB","PNBHOUSING","POLICYBZR","POLYCAB","POWERGRID","POWERINDIA","PRESTIGE","PTC","PVRINOX","RAMCOCEM","RBLBANK","RECLTD","RELIANCE","SAIL","SAMMAANCAP","SBICARD","SBILIFE","SBIN","SHREECEM","SHRIRAMFIN","SIEMENS","SJVN","SONACOMS","SRF","STARHEALTH","SUNPHARMA","SUPREMEIND","SUZLON","SWIGGY","SYNGENE","TATACHEM","TATACOMM","TATACONSUM","TATAELXSI","TATAMOTORS","TATAPOWER","TATASTEEL","TATATECH","TCS","TECHM","TITAN","TORNTPHARM","TORNTPOWER","TRENT","TVSMOTOR","UBL","ULTRACEMCO","UNIONBANK","UNITDSPR","UPL","VBL","VEDL","VOLTAS","WIPRO","YESBANK","ZENTEC","ZYDUSLIFE"]
+
+
+def _secret_values():
+    return [os.environ.get(k, "") for k in
+            ("DHAN_CLIENT_ID", "DHAN_PIN", "DHAN_TOTP_SECRET",
+             "TELEGRAM_TOKEN")]
+
+
+def sanitize(text):
+    out = str(text)
+    for s in _secret_values():
+        if s and len(s) >= 3:
+            out = out.replace(s, "***")
+    return out[:300]
+
+
+def totp_code(secret_b32, at=None, digits=6, period=30):
+    """RFC 6238 TOTP from a base32 secret (spaces/dashes tolerated)."""
+    key = base64.b32decode(
+        secret_b32.replace(" ", "").replace("-", "").upper()
+        + "=" * (-len(secret_b32.replace(" ", "").replace("-", "")) % 8))
+    counter = int((at if at is not None else time.time()) // period)
+    digest = hmac.new(key, struct.pack(">Q", counter),
+                      hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return str(code % (10 ** digits)).zfill(digits)
+
+
+class DhanError(RuntimeError):
+    pass
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        raise DhanError("redirect refused, verify endpoint")
+
+
+def _http(method, url, headers=None, body=None, timeout=30):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        "Content-Type": "application/json", "Accept": "application/json",
+        **(headers or {})})
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(
+                req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode(errors="replace")
+        try:
+            return exc.code, json.loads(raw)
+        except Exception:
+            return exc.code, {"error": raw[:300]}
+
+
+class DhanClient:
+    """Token generated in-memory from env secrets; never printed/stored."""
+
+    def __init__(self):
+        self.client_id = os.environ.get("DHAN_CLIENT_ID", "")
+        pin = os.environ.get("DHAN_PIN", "")
+        secret = os.environ.get("DHAN_TOTP_SECRET", "")
+        if not (self.client_id and pin and secret):
+            raise DhanError("missing DHAN_CLIENT_ID/DHAN_PIN/DHAN_TOTP_SECRET")
+        qs = urllib.parse.urlencode({
+            "dhanClientId": self.client_id, "pin": pin,
+            "totp": totp_code(secret)})
+        status, out = _http("POST", f"{AUTH_URL}?{qs}")
+        token = out.get("accessToken") or out.get("access_token")
+        if status != 200 or not token:
+            raise DhanError(sanitize(
+                f"token generation failed HTTP {status} "
+                f"{out.get('errorMessage') or out.get('message') or ''}"))
+        self._token = token
+        self._last = {"data": 0.0, "quote": 0.0, "optionchain": 0.0}
+        self._lock = threading.RLock()
+
+    def _pace(self, bucket, interval):
+        with self._lock:
+            now = time.monotonic()
+            start = max(now, self._last[bucket] + interval)
+            self._last[bucket] = start
+        if start > now:
+            time.sleep(start - now)
+
+    def _call(self, path, method="GET", body=None, client_id=False,
+              bucket="data", interval=0.21):
+        for attempt in range(3):
+            self._pace(bucket, interval)
+            headers = {"access-token": self._token}
+            if client_id:
+                headers["client-id"] = self.client_id
+            try:
+                status, out = _http(method, BASE + path, headers, body)
+            except (urllib.error.URLError, TimeoutError):
+                if attempt < 2:
+                    time.sleep(1.0)
+                    continue
+                raise DhanError(f"Dhan request timed out: {path}")
+            code = str(out.get("errorCode", "")) if isinstance(out, dict) else ""
+            if (status == 429 or code == "RL001") and attempt < 2:
+                time.sleep(1.2 if bucket != "optionchain" else 3.2)
+                continue
+            if status != 200 or (isinstance(out, dict)
+                                 and out.get("status") == "failure"):
+                msg = ""
+                if isinstance(out, dict):
+                    msg = out.get("errorMessage") or out.get("error") or ""
+                raise DhanError(sanitize(f"{path} HTTP {status} {msg}"))
+            return out
+        raise DhanError(f"Dhan request failed: {path}")
+
+    def profile_sanitized(self):
+        out = self._call("/profile")
+        return {k: out.get(k) for k in
+                ("dataPlan", "dataValidity", "tokenValidity")
+                if out.get(k) is not None}
+
+    def candles(self, kind, info, from_date, to_date, interval=15):
+        body = {"securityId": str(info["security_id"]),
+                "exchangeSegment": info["segment"],
+                "instrument": info["instrument"],
+                "fromDate": from_date, "toDate": to_date, "oi": "false"}
+        if kind == "intraday":
+            body["interval"] = str(interval)
+            out = self._call("/charts/intraday", "POST", body)
+        else:
+            body["expiryCode"] = 0
+            out = self._call("/charts/historical", "POST", body)
+        ts = out.get("timestamp") or []
+        bars = []
+        for i, t in enumerate(ts):
+            bars.append({
+                "ts": datetime.datetime.fromtimestamp(t, IST),
+                "open": float(out["open"][i]), "high": float(out["high"][i]),
+                "low": float(out["low"][i]), "close": float(out["close"][i]),
+                "volume": float((out.get("volume") or [0] * len(ts))[i] or 0)})
+        return sorted(bars, key=lambda b: b["ts"])
+
+    def quote_batch(self, mapping):
+        return self._call("/marketfeed/quote", "POST",
+                          {s: [int(i) for i in ids]
+                           for s, ids in mapping.items() if ids},
+                          client_id=True, bucket="quote", interval=1.05)
+
+    def expirylist(self, info):
+        out = self._call("/optionchain/expirylist", "POST",
+                         {"UnderlyingScrip": int(info["security_id"]),
+                          "UnderlyingSeg": info["segment"]},
+                         client_id=True, bucket="optionchain", interval=3.05)
+        return out.get("data") or []
+
+    def optionchain(self, info, expiry):
+        out = self._call("/optionchain", "POST",
+                         {"UnderlyingScrip": int(info["security_id"]),
+                          "UnderlyingSeg": info["segment"], "Expiry": expiry},
+                         client_id=True, bucket="optionchain", interval=3.05)
+        return out.get("data") or {}
+
+
+def instrument_map():
+    """Public scrip master -> {symbol: equity/index + nearest futures lot}."""
+    if not (os.path.exists(MASTER_CSV)
+            and time.time() - os.path.getmtime(MASTER_CSV) < 20 * 3600):
+        req = urllib.request.Request(MASTER_URL,
+                                     headers={"User-Agent": "Mozilla/5.0"})
+        tmp = MASTER_CSV + ".tmp"
+        with urllib.request.urlopen(req, timeout=180) as resp, \
+                open(tmp, "wb") as fh:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                fh.write(chunk)
+        os.replace(tmp, MASTER_CSV)
+    today = datetime.datetime.now(IST).date().isoformat()
+    equities, futures = {}, {}
+    with open(MASTER_CSV, newline="") as fh:
+        for r in csv.DictReader(fh):
+            sym = (r.get("UNDERLYING_SYMBOL") or "").strip()
+            if not sym:
+                continue
+            if r["EXCH_ID"] == "NSE" and r["SEGMENT"] == "E" \
+                    and r["INSTRUMENT"] == "EQUITY":
+                equities[sym] = {"security_id": int(r["SECURITY_ID"]),
+                                 "segment": "NSE_EQ", "instrument": "EQUITY"}
+            elif r["INSTRUMENT"] == "INDEX" and sym in ("NIFTY", "BANKNIFTY"):
+                equities[sym] = {"security_id": int(r["SECURITY_ID"]),
+                                 "segment": "IDX_I", "instrument": "INDEX"}
+            elif r["EXCH_ID"] == "NSE" and r["INSTRUMENT"] in ("FUTSTK", "FUTIDX"):
+                exp = (r.get("SM_EXPIRY_DATE") or "")[:10]
+                if exp >= today:
+                    cur = futures.get(sym)
+                    if cur is None or exp < cur["fut_expiry"]:
+                        futures[sym] = {
+                            "fut_expiry": exp,
+                            "lot": float(r["LOT_SIZE"] or 0) or None}
+    for sym, info in equities.items():
+        info.update(futures.get(sym, {}))
+    return equities
+
+
+def vwap(bars):
+    pv = sum(((b["high"] + b["low"] + b["close"]) / 3) * b["volume"]
+             for b in bars)
+    vol = sum(b["volume"] for b in bars)
+    return pv / vol if vol > 0 else (bars[-1]["close"] if bars else 0)
+
+
+def atr14(daily):
+    trs = []
+    for i in range(1, len(daily)):
+        d, p = daily[i], daily[i - 1]
+        trs.append(max(d["high"] - d["low"], abs(d["high"] - p["close"]),
+                       abs(d["low"] - p["close"])))
+    return sum(trs[-14:]) / len(trs[-14:]) if trs else 0
+
+
+def pressure(bars, direction):
+    """(points 0-15, label) from up/down-candle volume share + close loc.
+    Order-book share overrides when quote supplied separately."""
+    total = sum(b["volume"] for b in bars)
+    if total <= 0 or not bars:
+        return 0, "pressure n/a"
+    up = sum(b["volume"] for b in bars if b["close"] >= b["open"]) / total
+    share = up if direction == "CE" else 1 - up
+    hi, lo = max(b["high"] for b in bars), min(b["low"] for b in bars)
+    loc = (bars[-1]["close"] - lo) / (hi - lo) if hi > lo else 0.5
+    if direction == "PE":
+        loc = 1 - loc
+    pts = 8 if share >= 0.65 else 5 if share >= 0.58 else 3 if share >= 0.52 else 0
+    pts += 7 if loc >= 0.8 else 4 if loc >= 0.65 else 0
+    who = "buyers" if direction == "CE" else "sellers"
+    return pts, f"{who} proxy {share:.0%} candle-volume, close-loc {loc:.0%}"
+
+
+def evaluate(sym, daily, intra, quote, nifty_ch, now_ist, observe=False):
+    """Return pick dict, shortlist dict (observe), or None. Both sides."""
+    if len(daily) < 25 or len(intra) < 2:
+        return None
+    today = intra[-1]["ts"].date()
+    t15 = [b for b in intra if b["ts"].date() == today]
+    if len(t15) < 2:
+        return None
+    prev = daily[-2] if daily[-1]["ts"].date() == today else daily[-1]
+    pdh, pdl, prev_close = prev["high"], prev["low"], prev["close"]
+    curr = t15[-1]["close"]
+    avg5 = sum(b["volume"] for b in daily[-6:-1]) / 5 if len(daily) >= 6 else 0
+    elapsed = (t15[-1]["ts"].hour * 60 + t15[-1]["ts"].minute) - (9 * 60 + 15) + 15
+    frac = min(1.0, max(15 / 375, elapsed / 375))
+    vol_ratio = (sum(b["volume"] for b in t15) / (avg5 * frac)) if avg5 > 0 else 0
+    vw = vwap(t15)
+    gap = (t15[0]["open"] - prev_close) / prev_close * 100 if prev_close else 0
+
+    if observe:
+        near = []
+        if curr >= pdh * 0.997:
+            near.append("CE near/above PDH")
+        if curr <= pdl * 1.003:
+            near.append("PE near/below PDL")
+        if near and vol_ratio > 1.0:
+            return {"symbol": sym, "watch": near, "curr": round(curr, 2),
+                    "pdh": round(pdh, 2), "pdl": round(pdl, 2),
+                    "vol_ratio": round(vol_ratio, 2),
+                    "vwap": round(vw, 2)}
+        return None
+
+    picks = []
+    for direction in ("CE", "PE"):
+        if direction == "CE" and nifty_ch < -1.5:
+            continue
+        if direction == "PE" and nifty_ch > 1.5:
+            continue
+        level = pdh if direction == "CE" else pdl
+        sign = 1 if direction == "CE" else -1
+        if sign * (curr - level) <= 0:
+            continue
+        if not all(sign * (b["close"] - level) > 0 for b in t15[-2:]):
+            continue  # break must hold on last two 15m closes
+        if direction == "CE" and curr <= vw:
+            continue
+        if direction == "PE" and curr >= vw:
+            continue
+        ext_pct = abs(curr - level) / level * 100
+        if ext_pct > 3.0:
+            continue  # chasing
+        if vol_ratio <= 1.0:
+            continue  # volume must beat last-1-week average pace
+        gap_dir = gap if direction == "CE" else -gap
+        # Retest: a bar after the break came back within 0.3% of level,
+        # closed on trade side; trigger = later/strong close beyond it.
+        retest, variant = None, None
+        broke_at = next((i for i, b in enumerate(t15)
+                         if sign * (b["close"] - level) > 0), None)
+        if broke_at is not None:
+            for i in range(broke_at + 1, len(t15)):
+                b = t15[i]
+                touched = (b["low"] <= level * 1.003 if direction == "CE"
+                           else b["high"] >= level * 0.997)
+                held = sign * (b["close"] - level) > 0
+                if touched and held:
+                    later = t15[i + 1:]
+                    trig = any(sign * (x["close"] - (b["high"] if direction == "CE"
+                               else b["low"])) > 0 for x in later)
+                    strong = (b["close"] - b["open"]) * sign > 0 and \
+                        abs(b["close"] - b["open"]) >= 0.6 * max(
+                            b["high"] - b["low"], 1e-9)
+                    if trig or strong or i == len(t15) - 1:
+                        retest, variant = b, "RETEST"
+                    break
+        if retest is None:
+            # Momentum shallow pullback (shadow): strong break, vol>=1.5x,
+            # pullback holds VWAP/breakout midpoint, no gap chase >1.5%.
+            if vol_ratio < 1.5 or gap_dir > 1.5 or broke_at is None:
+                continue
+            brk = t15[broke_at]
+            mid = (brk["high"] + brk["low"]) / 2
+            pull = t15[broke_at + 1:]
+            if not pull:
+                continue
+            hold = min(b["low"] for b in pull) if direction == "CE" \
+                else max(b["high"] for b in pull)
+            ok = (hold >= max(vw, mid) * 0.999 if direction == "CE"
+                  else hold <= min(vw, mid) * 1.001)
+            if not ok:
+                continue
+            retest = {"low": hold, "high": hold}
+            variant = "MOMENTUM"
+        pts, label = pressure(t15, direction)
+        if quote:
+            buy = float(quote.get("buy_quantity") or 0)
+            sell = float(quote.get("sell_quantity") or 0)
+            if buy + sell > 0:
+                share = (buy if direction == "CE" else sell) / (buy + sell)
+                ob_pts = 15 if share >= 0.65 else 10 if share >= 0.58 \
+                    else 5 if share >= 0.52 else 0
+                if ob_pts > pts:
+                    pts = ob_pts
+                    label = (f"order-book pending "
+                             f"{'buy' if direction == 'CE' else 'sell'} "
+                             f"{share:.0%} (not traded qty)")
+        if 0.5 < gap_dir <= 1.5 and (vol_ratio < 1.5 or pts < 10):
+            continue
+        score = 15  # break + hold
+        score += 15 if vol_ratio >= 2 else 10 if vol_ratio >= 1.5 else 5
+        score += 10 if sign * (curr - vw) > 0 else 0
+        score += 10 if variant == "RETEST" else 7
+        score += pts
+        score += 5 if ext_pct <= 1.5 else 2
+        highs20 = max(b["high"] for b in daily[-21:-1])
+        lows20 = min(b["low"] for b in daily[-21:-1])
+        room = (highs20 - curr) / curr * 100 if direction == "CE" \
+            else (curr - lows20) / curr * 100
+        score += 5 if room > 1.5 or sign * (curr - (highs20 if direction == "CE"
+                                                    else lows20)) >= 0 else 1
+        if now_ist.time() >= datetime.time(11, 15):
+            score -= 8
+        elif now_ist.time() >= datetime.time(11, 0):
+            score -= 5
+        if score < MIN_SCORE:
+            continue
+        entry = curr
+        extreme = retest["low"] if direction == "CE" else retest["high"]
+        atr = atr14(daily)
+        buffer = 0.15 * atr if atr else entry * 0.001
+        sl = min(extreme, level) - buffer if direction == "CE" \
+            else max(extreme, level) + buffer
+        risk = abs(entry - sl)
+        cap = entry * (0.008 if variant == "MOMENTUM" else 0.012)
+        if risk > cap:
+            sl = entry - sign * cap
+            risk = cap
+        if atr and (risk > 1.5 * atr or risk < 0.08 * atr):
+            continue  # stop too wide / inside noise
+        picks.append({
+            "symbol": sym, "direction": f"BUY {direction}",
+            "setup": ("PDH breakout + retest" if direction == "CE"
+                      else "PDL breakdown + retest") if variant == "RETEST"
+                     else f"{'PDH' if direction == 'CE' else 'PDL'} "
+                          "MOMENTUM shallow pullback (shadow, smaller)",
+            "variant": variant, "score": int(score),
+            "entry": round(entry, 2), "sl": round(sl, 2),
+            "tp1": round(entry + sign * 1.5 * risk, 2),
+            "tp2": round(entry + sign * 2.5 * risk, 2),
+            "tp3": round(entry + sign * 4 * risk, 2),
+            "level": round(level, 2), "vwap": round(vw, 2),
+            "vol_ratio": round(vol_ratio, 2), "pressure": label,
+            "gap_pct": round(gap, 2), "ext_pct": round(ext_pct, 2),
+            "checks": {"break_hold": True, "retest": variant == "RETEST",
+                       "vwap_side": True, "volume_gt_1wk": True,
+                       "nifty_regime_ok": True, "news_checked": False}})
+    if not picks:
+        return None
+    picks.sort(key=lambda p: (p["variant"] != "RETEST", -p["score"]))
+    return picks[0]
+
+
+def option_plan(client, info, pick):
+    """ATM premium entry/SL/TP estimate + caps from live Dhan chain."""
+    expiries = client.expirylist(info)
+    if not expiries:
+        raise DhanError("no expiries")
+    expiry = expiries[0]
+    data = client.optionchain(info, expiry)
+    oc = data.get("oc") or {}
+    spot = float(data.get("last_price") or pick["entry"])
+    strikes = sorted(float(k) for k in oc)
+    if not strikes:
+        raise DhanError("empty chain")
+    atm = min(strikes, key=lambda k: abs(k - spot))
+    side_name = "ce" if pick["direction"].endswith("CE") else "pe"
+    row = (oc.get(f"{atm:.6f}") or {}).get(side_name) or {}
+    ce_oi = [(float(k), float((v.get("ce") or {}).get("oi") or 0))
+             for k, v in oc.items()]
+    pe_oi = [(float(k), float((v.get("pe") or {}).get("oi") or 0))
+             for k, v in oc.items()]
+    pcr = sum(v for _, v in pe_oi) / max(1.0, sum(v for _, v in ce_oi))
+    pain = {k: sum(max(0, k - s) * oi for s, oi in ce_oi)
+            + sum(max(0, s - k) * oi for s, oi in pe_oi) for k in strikes}
+    cw = [x for x in ce_oi if x[0] >= spot]
+    pw = [x for x in pe_oi if x[0] <= spot]
+    bid = float(row.get("top_bid_price") or 0)
+    ask = float(row.get("top_ask_price") or 0)
+    ltp = float(row.get("last_price") or 0)
+    delta = abs(float((row.get("greeks") or {}).get("delta") or 0))
+    lot = info.get("lot")
+    entry_prem = ask or ltp
+    stock_risk = abs(pick["entry"] - pick["sl"])
+    plan = {"expiry": expiry, "strike": atm, "side": side_name.upper(),
+            "lot": lot, "premium_ltp": ltp or None,
+            "premium_bid": bid or None, "premium_ask": ask or None,
+            "premium_entry": round(entry_prem, 2) if entry_prem else None,
+            "delta": delta or None,
+            "iv": row.get("implied_volatility"),
+            "oi": row.get("oi"), "volume": row.get("volume"),
+            "pcr": round(pcr, 2), "max_pain": min(pain, key=pain.get),
+            "call_wall": max(cw, key=lambda x: x[1])[0] if cw else None,
+            "put_wall": max(pw, key=lambda x: x[1])[0] if pw else None,
+            "spot": spot}
+    if entry_prem and delta and lot:
+        prem_risk = delta * stock_risk
+        plan.update({
+            "premium_sl_est": round(max(0.05, entry_prem - prem_risk), 2),
+            "premium_tp1_est": round(entry_prem + delta
+                                     * abs(pick["tp1"] - pick["entry"]), 2),
+            "premium_tp2_est": round(entry_prem + delta
+                                     * abs(pick["tp2"] - pick["entry"]), 2),
+            "outlay_inr": round(entry_prem * lot),
+            "risk_inr_est": round(prem_risk * lot),
+            "within_caps": bool(entry_prem * lot <= PREMIUM_CAP
+                                and prem_risk * lot <= RISK_CAP),
+            "estimate_note": "delta-linear estimate, gamma/theta ignored; "
+                             "recheck live premium/spread before order"})
+    else:
+        plan["within_caps"] = False
+        plan["estimate_note"] = "premium/delta/lot incomplete, verify live"
+    return plan
+
+
+def send_telegram(msg):
+    token = os.environ.get("TELEGRAM_TOKEN", "")
+    chat = os.environ.get("TELEGRAM_CHAT_ID", "")
+    if not token or not chat:
+        return False
+    try:
+        data = urllib.parse.urlencode(
+            {"chat_id": chat, "text": msg}).encode()
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage", data=data)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def write_result(result):
+    with open(RESULT_FILE, "w") as fh:
+        json.dump(result, fh, indent=2, sort_keys=True)
+
+
+def base_result(now_ist, status):
+    return {"schema_version": 1, "source": "dhan-github",
+            "generated_at_ist": now_ist.isoformat(),
+            "generated_at_dubai": now_ist.astimezone(DUBAI).isoformat(),
+            "status": status, "session_ok": False, "profile": None,
+            "nifty": None, "shortlist": [], "picks": [],
+            "best_setup": None, "alert_key": None,
+            "telegram_sent": False, "error": None,
+            "news_checked": False,
+            "note": "simplified GitHub core scan; Kai rechecks news/"
+                    "location/live premium before any alert here"}
+
+
+def scan(now_ist, observe):
+    client = DhanClient()
+    profile = client.profile_sanitized()
+    if str(profile.get("dataPlan", "")).lower() != "active":
+        raise DhanError("Dhan dataPlan not Active")
+    imap = instrument_map()
+    today = now_ist.date()
+    frm_d = str(today - datetime.timedelta(days=100))
+    frm_i = str(today - datetime.timedelta(days=8))
+    to = str(today + datetime.timedelta(days=1))
+
+    def fetch(sym):
+        info = imap.get(ALIASES.get(sym, sym))
+        if not info:
+            return sym, None
+        try:
+            daily = client.candles("historical", info, frm_d, to)
+            intra = client.candles("intraday", info, frm_i, to, 15)
+            return sym, (info, daily, intra)
+        except Exception:
+            return sym, None
+
+    nifty_info = imap.get("NIFTY")
+    nifty = None
+    nifty_ch = 0.0
+    if nifty_info:
+        nd = client.candles("historical", nifty_info, frm_d, to)
+        ni = client.candles("intraday", nifty_info, frm_i, to, 15)
+        if len(nd) >= 2 and ni:
+            prev = nd[-2] if nd[-1]["ts"].date() == today else nd[-1]
+            curr = ni[-1]["close"]
+            nifty_ch = (curr - prev["close"]) / prev["close"] * 100
+            nifty = {"curr": round(curr, 2), "pdh": round(prev["high"], 2),
+                     "pdl": round(prev["low"], 2),
+                     "prev_close": round(prev["close"], 2),
+                     "day_ch_pct": round(nifty_ch, 2),
+                     "vwap": round(vwap([b for b in ni
+                                         if b["ts"].date() == today]), 2)}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        fetched = dict(pool.map(fetch, FO_LIST))
+    ok = {s: v for s, v in fetched.items() if v}
+    quotes = {}
+    try:
+        mapping, id2sym = {}, {}
+        for sym, (info, _, _) in ok.items():
+            mapping.setdefault(info["segment"], []).append(info["security_id"])
+            id2sym[(info["segment"], info["security_id"])] = sym
+        out = client.quote_batch(mapping)
+        for seg, rows in (out.get("data") or {}).items():
+            for sid, q in rows.items():
+                sym = id2sym.get((seg, int(sid)))
+                if sym:
+                    quotes[sym] = q
+    except Exception:
+        quotes = {}
+    results = []
+    for sym, (info, daily, intra) in ok.items():
+        pick = evaluate(sym, daily, intra, quotes.get(sym),
+                        nifty_ch, now_ist, observe=observe)
+        if pick:
+            pick["_info"] = info
+            results.append(pick)
+    return client, profile, nifty, results, len(ok)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Dhan GitHub Indian scan")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--force", action="store_true",
+                    help="run outside market hours (generates token!)")
+    ap.add_argument("--observe", action="store_true",
+                    help="force observe/shortlist mode")
+    ap.add_argument("--limit", type=int, default=0)
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    if args.limit:
+        del FO_LIST[args.limit:]
+    now_ist = datetime.datetime.now(IST)
+    t = now_ist.time()
+    market_day = now_ist.weekday() < 5 and \
+        now_ist.date().isoformat() not in HOLIDAYS
+    observe = args.observe or (market_day
+                               and datetime.time(9, 15) <= t < datetime.time(9, 45))
+    entry_window = market_day and datetime.time(9, 45) <= t <= datetime.time(11, 30)
+    if not args.force and not (observe or entry_window):
+        # Do NOT generate a token outside scan windows: it would
+        # invalidate the Muse Dhan token for nothing.
+        result = base_result(now_ist, "market_closed" if not market_day
+                             else "outside_window")
+        write_result(result)
+        print(f"{result['status']} {now_ist:%a %H:%M} IST, no token generated")
+        return 0
+    result = base_result(now_ist, "observe" if observe else "no_setup")
+    try:
+        client, profile, nifty, results, ok_count = scan(now_ist, observe)
+        result.update({"session_ok": True, "profile": profile,
+                       "nifty": nifty, "symbols_scanned": ok_count,
+                       "symbols_total": len(FO_LIST)})
+        if observe:
+            results.sort(key=lambda r: -r["vol_ratio"])
+            result["shortlist"] = [{k: v for k, v in r.items()
+                                    if not k.startswith("_")}
+                                   for r in results[:10]]
+            print(f"observe shortlist {len(result['shortlist'])} "
+                  f"of {ok_count} scanned")
+        else:
+            results.sort(key=lambda p: (p["variant"] != "RETEST",
+                                        -p["score"], -p["vol_ratio"]))
+            picks = []
+            for pick in results[:5]:
+                info = pick.pop("_info")
+                try:
+                    pick["option"] = option_plan(client, info, pick)
+                except Exception as exc:
+                    pick["option"] = {"within_caps": False,
+                                      "error": sanitize(exc)}
+                picks.append(pick)
+            result["picks"] = picks
+            best = next((p for p in picks
+                         if (p.get("option") or {}).get("within_caps")), None)
+            if best:
+                result["status"] = "setup"
+                result["best_setup"] = best
+                result["alert_key"] = (
+                    f"{now_ist.date()}:{best['symbol']}:{best['direction']}:"
+                    f"{best['variant']}:{best['entry']}")
+                result["telegram_sent"] = maybe_telegram(best, now_ist)
+            print(f"scanned {ok_count}, picks {len(picks)}, "
+                  f"status {result['status']}")
+    except Exception as exc:
+        result.update({"status": "error", "error": sanitize(exc)})
+        print(f"error: {result['error']}")
+        write_result(result)
+        return 1
+    write_result(result)
+    return 0
+
+
+def maybe_telegram(best, now_ist):
+    try:
+        state = json.load(open(ALERTED_FILE))
+        if state.get("date") != str(now_ist.date()):
+            state = {"date": str(now_ist.date()), "keys": []}
+    except Exception:
+        state = {"date": str(now_ist.date()), "keys": []}
+    key = (f"{best['symbol']}:{best['direction']}:{best['variant']}:"
+           f"{best['entry']}")
+    if key in state["keys"]:
+        return False
+    opt = best.get("option") or {}
+    msg = (f"✅ URGENT — TAKE ORDER CHECK NOW ✅\n"
+           f"{best['symbol']} {best['direction']} score {best['score']} "
+           f"{best['setup']}\nStock entry {best['entry']} SL {best['sl']} "
+           f"TP1 {best['tp1']} TP2 {best['tp2']}\n"
+           f"Option {opt.get('strike')} {opt.get('side')} exp "
+           f"{opt.get('expiry')} lot {opt.get('lot')} premium entry "
+           f"{opt.get('premium_entry')} SL~{opt.get('premium_sl_est')} "
+           f"TP1~{opt.get('premium_tp1_est')} risk~Rs"
+           f"{opt.get('risk_inr_est')}\nVol {best['vol_ratio']}x | "
+           f"{best['pressure']} | news NOT checked, Kai check before order")
+    sent = send_telegram(msg)
+    if sent:
+        state["keys"].append(key)
+        json.dump(state, open(ALERTED_FILE, "w"))
+    return sent
+
+
+def _bar(day, hh, mm, o, h, l, c, v):
+    return {"ts": datetime.datetime(2026, 12, day, hh, mm, tzinfo=IST),
+            "open": o, "high": h, "low": l, "close": c, "volume": v}
+
+
+def self_test():
+    # RFC 6238 vector: secret ASCII "12345678901234567890", t=59 -> 287082
+    secret = base64.b32encode(b"12345678901234567890").decode()
+    assert totp_code(secret, at=59) == "287082", totp_code(secret, at=59)
+    assert sanitize("pin 1234 leak") == "pin 1234 leak"  # no env, no-op
+    os.environ["DHAN_PIN"] = "987654"
+    assert "987654" not in sanitize("x987654y")
+    del os.environ["DHAN_PIN"]
+    now = datetime.datetime(2026, 12, 21, 10, 0, tzinfo=IST)
+    daily = [_bar(1 + i % 18, 15, 30, 100, 102, 98, 101, 100000)
+             for i in range(30)]
+    daily[-2] = _bar(18, 15, 30, 100, 105, 99, 104, 100000)  # PDH 105
+    daily[-1] = _bar(21, 15, 30, 104, 108, 103, 107.5, 300000)
+    intra = [_bar(21, 9, 15, 104, 106, 103.5, 105.8, 80000),
+             _bar(21, 9, 30, 105.8, 106.5, 105.1, 105.4, 60000),
+             _bar(21, 9, 45, 105.4, 106.8, 105.3, 106.6, 90000),
+             _bar(21, 10, 0, 106.6, 107, 106.2, 106.8, 70000)]
+    pick = evaluate("TEST", daily, intra, {"buy_quantity": 700,
+                                           "sell_quantity": 300},
+                    0.4, now)
+    assert pick and pick["direction"] == "BUY CE", pick
+    assert pick["variant"] == "RETEST" and pick["score"] >= MIN_SCORE, pick
+    assert pick["sl"] < pick["entry"] < pick["tp1"] < pick["tp2"]
+    assert pick["entry"] - pick["sl"] <= pick["entry"] * 0.012 + 0.01
+    # PE mirror
+    daily_pe = [_bar(1 + i % 18, 15, 30, 100, 102, 98, 99, 100000)
+                for i in range(30)]
+    daily_pe[-2] = _bar(18, 15, 30, 100, 101, 95, 96, 100000)  # PDL 95
+    daily_pe[-1] = _bar(21, 15, 30, 96, 97, 92, 92.5, 300000)
+    intra_pe = [_bar(21, 9, 15, 96, 96.5, 94, 94.2, 80000),
+                _bar(21, 9, 30, 94.2, 94.9, 93.5, 94.6, 60000),
+                _bar(21, 9, 45, 94.6, 94.7, 92.4, 92.6, 90000),
+                _bar(21, 10, 0, 92.6, 93.2, 92, 92.2, 70000)]
+    pick_pe = evaluate("TESTPE", daily_pe, intra_pe,
+                       {"buy_quantity": 300, "sell_quantity": 700},
+                       -0.4, now)
+    assert pick_pe and pick_pe["direction"] == "BUY PE", pick_pe
+    # Nifty regime blocks CE on strong down day; flat/low volume no pick
+    assert evaluate("TEST", daily, intra, None, -2.0, now) is None
+    low_vol = [dict(b, volume=1000) for b in intra]
+    assert evaluate("TEST", daily, low_vol, None, 0.4, now) is None
+    # Observe shortlist
+    obs = evaluate("TEST", daily, intra, None, 0.4, now, observe=True)
+    assert obs and "CE near/above PDH" in obs["watch"], obs
+    # Result JSON sanitized shape
+    r = base_result(now, "no_setup")
+    blob = json.dumps(r)
+    assert "accessToken" not in blob and "DHAN_PIN" not in blob
+    print("self-test PASS: TOTP vector, sanitize, CE/PE retest, "
+          "regime block, volume gate, observe, result shape; "
+          f"universe {len(FO_LIST)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
