@@ -651,6 +651,24 @@ def evaluate(sym, daily, intra, quote, nifty_ch, now_ist, observe=False):
             risk = cap
         if atr and (risk > 1.5 * atr or risk < 0.08 * atr):
             continue  # stop too wide / inside noise
+        # Backtest shadow tag (2026-12-20 improvement sweep, shadow only,
+        # no selection/alert change, NOT live promotion): classic retest
+        # vol>=1.5x + risk>=0.5% (skip tight-SL) + beyond 5-day extreme
+        # was -0.020R vs -0.113R base; momentum risk>=0.5% + 5D chain +
+        # Nifty aligned closest shadow. Still negative after option
+        # costs; paper journal must prove before any live rule.
+        hist = daily[:-1] if daily[-1]["ts"].date() == today else daily
+        chain5_level = (max(b["high"] for b in hist[-5:]) if direction == "CE"
+                        else min(b["low"] for b in hist[-5:]))
+        chain5 = sign * (curr - chain5_level) > 0
+        risk_pct = risk / entry * 100 if entry else 0
+        nifty_aligned = sign * nifty_ch > 0
+        if variant == "RETEST" and vol_ratio >= 1.5 and risk_pct >= 0.5 and chain5:
+            bt_shadow = "BT-SHADOW-A"
+        elif variant == "MOMENTUM" and risk_pct >= 0.5 and chain5 and nifty_aligned:
+            bt_shadow = "BT-SHADOW-MOM"
+        else:
+            bt_shadow = None
         picks.append({
             "symbol": sym, "direction": f"BUY {direction}",
             "setup": ("PDH breakout + retest" if direction == "CE"
@@ -665,9 +683,13 @@ def evaluate(sym, daily, intra, quote, nifty_ch, now_ist, observe=False):
             "level": round(level, 2), "vwap": round(vw, 2),
             "vol_ratio": round(vol_ratio, 2), "pressure": label,
             "gap_pct": round(gap, 2), "ext_pct": round(ext_pct, 2),
+            "backtest_shadow": bt_shadow,
+            "risk_pct": round(risk_pct, 3), "chain5": chain5,
             "checks": {"break_hold": True, "retest": variant == "RETEST",
                        "vwap_side": True, "volume_gt_1wk": True,
-                       "nifty_regime_ok": True, "news_checked": False}})
+                       "nifty_regime_ok": True, "news_checked": False,
+                       "bt_shadow_a": bt_shadow == "BT-SHADOW-A",
+                       "bt_shadow_mom": bt_shadow == "BT-SHADOW-MOM"}})
     if not picks:
         return None
     picks.sort(key=lambda p: (p["variant"] != "RETEST", -p["score"]))
