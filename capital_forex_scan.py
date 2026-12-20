@@ -27,6 +27,16 @@ Env:
   TELEGRAM_TOKEN     optional, for alerts
   TELEGRAM_CHAT_ID   optional, for alerts
   DEDUPE_FILE        optional path (default: capital_alerted.json)
+  CACHE_FILE         optional path (default: capital_candle_cache.json)
+                     Completed DAY/HOUR_4 candles cached between runs
+                     (GitHub Actions cache) until their next candle
+                     boundary; HOUR candles + quote fetched every run.
+                     Normal 5-min run: 1 login + 38 HOUR + 38 quotes
+                     = 77 calls (was 153). A run crossing a 4H boundary
+                     adds 38, a DAY boundary adds 38 (153 worst case,
+                     once a day). Requests start at most every 0.12s
+                     (~8.3/s, under Capital's documented 10/s per user;
+                     login 1/run, under 1/s and 20-per-5-min per key).
   RESULT_FILE        optional path (default: capital_scan_result.json)
                      Sanitized JSON feed for Kai in Muse chat: timestamps,
                      per-pair bid/ask/spread/RSI/verdict, best setup.
@@ -100,6 +110,25 @@ RISK_NOTE = "Risk 3-6 AED, size manually in Capital.com (units, not lots)."
 
 
 # ---------- Capital.com read-only API ----------
+# Capital documents 10 requests/second per user (and POST /session
+# 1/second, 20 per 5 minutes per API key). We cap request *starts* at
+# one per 0.12s (~8.3/s) as a safety margin, but no longer sleep a
+# fixed 0.12s on top of network time: if a request already took
+# >=0.12s, the next starts immediately. Same rate ceiling, less delay.
+MIN_REQUEST_INTERVAL = 0.12
+
+
+def pacing_wait(last_start, now_mono, interval=MIN_REQUEST_INTERVAL):
+    """Seconds to wait before the next request may start."""
+    if last_start is None:
+        return 0.0
+    return max(0.0, interval - (now_mono - last_start))
+
+
+class CapitalRateLimited(SystemExit):
+    """HTTP 429: abort the whole run instead of hammering on."""
+
+
 class Capital:
     def __init__(self, env):
         self.base = LIVE_REST if env == "live" else DEMO_REST
@@ -112,9 +141,15 @@ class Capital:
                 "CAPITAL_KEY_PASSWORD environment variables "
                 "(set them as GitHub Secrets, never in code).")
         self.cst = self.token = None
+        self.calls = 0
+        self._last_start = None
 
     def _req(self, method, path, body=None, auth=True):
-        time.sleep(0.12)  # pace ~150 calls/run under Capital rate limits
+        wait = pacing_wait(self._last_start, time.monotonic())
+        if wait:
+            time.sleep(wait)
+        self._last_start = time.monotonic()
+        self.calls += 1
         headers = {"X-CAP-API-KEY": self.api_key,
                    "Content-Type": "application/json"}
         if auth and self.cst:
@@ -124,12 +159,20 @@ class Capital:
             self.base + path, method=method, headers=headers,
             data=json.dumps(body).encode() if body is not None else None)
         try:
-            with urllib.request.urlopen(req, timeout=25) as r:
+            with urllib.request.urlopen(req, timeout=15) as r:
                 return r.status, dict(r.headers), json.loads(r.read() or b"{}")
         except urllib.error.HTTPError as e:
             # Status + short server error only; never echo secrets/body.
+            msg = (f"Capital.com {method} {path.split('?')[0]} "
+                   f"failed: HTTP {e.code} {e.read()[:160]!r}")
+            if e.code == 429:
+                raise CapitalRateLimited(msg + " (rate limited, run aborted)")
+            raise SystemExit(msg)
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            # Network hang/reset must skip one epic (or fail login
+            # cleanly), never crash the whole scan with no result feed.
             raise SystemExit(f"Capital.com {method} {path.split('?')[0]} "
-                             f"failed: HTTP {e.code} {e.read()[:160]!r}")
+                             f"failed: network error {type(e).__name__}")
 
     def login(self):
         _, headers, _ = self._req("POST", "/session", {
@@ -168,6 +211,103 @@ class Capital:
         if bid is None or ask is None:
             return None
         return float(bid), float(ask)
+
+
+# ---------- Completed-candle cache (DAY / HOUR_4 only) ----------
+# candles() drops the in-progress bar, so the returned DAY/HOUR_4 set
+# cannot change until the current period ends. Caching it until that
+# boundary gives evaluate() exactly the candles a refetch would, at
+# zero API calls. HOUR candles and the quote are fetched every run,
+# so the 1H trigger and entry price are never cached.
+CACHE_PERIOD_SECONDS = {"DAY": 86400, "HOUR_4": 14400}
+# If the cached set was already past its boundary when fetched (market
+# gap over a weekend, or API lag at the roll), reuse it only this long
+# instead of refetching every 5 minutes until the next period closes.
+CACHE_MIN_REUSE_SECONDS = {"DAY": 3600, "HOUR_4": 900}
+# Fallback if a candle timestamp cannot be parsed: bounded staleness.
+CACHE_FALLBACK_TTL_SECONDS = {"DAY": 14400, "HOUR_4": 3000}
+CACHE_MIN_CANDLES = {"DAY": 55, "HOUR_4": 60}  # evaluate() minimums
+
+
+def _candle_time_epoch(text):
+    try:
+        dt = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def cache_expiry(resolution, candles, fetched_at):
+    """Epoch when a fetched completed-candle set may change.
+
+    Last completed candle starts at T, the in-progress one at
+    T+period, so the set is final until T+2*period. A set fetched
+    before its boundary expires exactly at the boundary (the next
+    run refetches and sees the new completed candle); a set already
+    past its boundary at fetch time (gap/lag) gets a short reuse
+    window so it self-heals without refetching every run.
+    """
+    period = CACHE_PERIOD_SECONDS[resolution]
+    last_t = _candle_time_epoch(candles[-1].get("t")) if candles else None
+    if last_t is None:
+        return fetched_at + CACHE_FALLBACK_TTL_SECONDS[resolution]
+    expiry = last_t + 2 * period
+    if fetched_at >= expiry:
+        return fetched_at + CACHE_MIN_REUSE_SECONDS[resolution]
+    return expiry
+
+
+def load_candle_cache(path):
+    try:
+        data = json.load(open(path))
+        entries = data.get("entries", {}) if isinstance(data, dict) else {}
+        return entries if isinstance(entries, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_candle_cache(path, entries, now_epoch):
+    keep = {}
+    for key, entry in entries.items():
+        epic = key.split("|", 1)[0]
+        if epic not in ASSET_CLASS or not isinstance(entry, dict):
+            continue
+        if now_epoch - float(entry.get("fetched_at", 0)) > 3 * 86400:
+            continue  # stale instrument/state, drop it
+        keep[key] = entry
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"version": 1, "entries": keep}, f)
+    os.replace(tmp, path)
+
+
+def cached_candles(entries, epic, resolution, now_epoch):
+    entry = entries.get(f"{epic}|{resolution}")
+    if not isinstance(entry, dict):
+        return None
+    candles = entry.get("candles")
+    if not isinstance(candles, list):
+        return None
+    if len(candles) < CACHE_MIN_CANDLES[resolution]:
+        return None
+    if now_epoch >= float(entry.get("expires_at", 0)):
+        return None
+    if not all(isinstance(c, dict)
+               and all(isinstance(c.get(k), (int, float))
+                       for k in ("o", "h", "l", "c"))
+               for c in candles):
+        return None
+    return candles
+
+
+def store_candles(entries, epic, resolution, candles, fetched_at):
+    entries[f"{epic}|{resolution}"] = {
+        "fetched_at": fetched_at,
+        "expires_at": cache_expiry(resolution, candles, fetched_at),
+        "candles": candles,
+    }
 
 
 # ---------- Indicators (plain lists, no pandas) ----------
@@ -499,6 +639,7 @@ def main():
     if args.self_test:
         return self_test()
 
+    started = time.monotonic()
     now = datetime.now(timezone.utc)
     env = os.environ.get("CAPITAL_ENV", "demo").lower()
     dubai_date = now.astimezone(timezone(timedelta(hours=4))).strftime("%Y-%m-%d")
@@ -529,14 +670,36 @@ def main():
         seen = set(json.load(open(dedupe_path)))
     except Exception:
         seen = set()
+    cache_path = os.environ.get("CACHE_FILE", "capital_candle_cache.json")
+    cache = load_candle_cache(cache_path)
+    cache_hits = 0
+
+    def daily_or_h4(epic, resolution):
+        nonlocal cache_hits
+        hit = cached_candles(cache, epic, resolution, time.time())
+        if hit is not None:
+            cache_hits += 1
+            return hit
+        fetched = cap.candles(epic, resolution)
+        store_candles(cache, epic, resolution, fetched, time.time())
+        return fetched
 
     setups, pairs = [], []
     for epic in epics:
         try:
-            daily = cap.candles(epic, "DAY")
-            h4 = cap.candles(epic, "HOUR_4")
-            h1 = cap.candles(epic, "HOUR")
-            q = cap.quote(epic)
+            daily = daily_or_h4(epic, "DAY")
+            h4 = daily_or_h4(epic, "HOUR_4")
+            h1 = cap.candles(epic, "HOUR")  # every run: 1H trigger
+            q = cap.quote(epic)             # every run: live entry
+        except CapitalRateLimited as e:
+            # 429: stop now, keep the cache, publish an error feed.
+            # The next 5-min run retries; hammering on only extends it.
+            save_candle_cache(cache_path, cache, time.time())
+            write_result(args.result_file, "error", pairs, None, now, env,
+                         session_ok=True, error=str(e))
+            print(f"Rate limited after {cap.calls} calls — run aborted, "
+                  f"next scheduled run retries.")
+            raise
         except SystemExit as e:
             print(f"{epic}: data error, skipped ({_sanitize(e)})")
             pairs.append(pair_row(epic, verdict="error", error=str(e)))
@@ -552,6 +715,9 @@ def main():
         if s:
             setups.append(s)
 
+    save_candle_cache(cache_path, cache, time.time())
+    print(f"Scan done: {cap.calls} Capital calls, {cache_hits} cached "
+          f"DAY/HOUR_4 sets reused, {time.monotonic() - started:.1f}s.")
     if not setups:
         write_result(args.result_file, "no_setup", pairs, None, now, env,
                      session_ok=True)
@@ -660,6 +826,69 @@ def self_test():
     assert len(EPICS) == len(set(EPICS)) == 38, EPICS
     print("self-test crypto candidate ok:", sc["name"], sc["alert_tier"],
           "universe", len(EPICS))
+    # Pacing: cap request starts at 0.12s, no fixed sleep over RTT.
+    assert pacing_wait(None, 100.0) == 0.0
+    assert abs(pacing_wait(100.0, 100.05) - 0.07) < 1e-9
+    assert pacing_wait(100.0, 100.30) == 0.0
+    assert 1 / MIN_REQUEST_INTERVAL < 10  # under Capital 10/s limit
+    print("self-test pacing ok: max", round(1 / MIN_REQUEST_INTERVAL, 1),
+          "req/s starts")
+    # Candle cache: expiry exactly at the next boundary, so a run
+    # after a 4H close always refetches and sees the new candle.
+    t0 = datetime(2026, 12, 21, 8, 0, tzinfo=timezone.utc).timestamp()
+    h4c = [dict(c, t="2026-12-21T04:00:00") for c in h4]  # last done 04:00
+    entries = {}
+    store_candles(entries, "EURUSD", "HOUR_4", h4c, t0 + 600)
+    assert entries["EURUSD|HOUR_4"]["expires_at"] == t0 + 4 * 3600
+    assert cached_candles(entries, "EURUSD", "HOUR_4", t0 + 3600) == h4c
+    assert cached_candles(entries, "EURUSD", "HOUR_4", t0 + 4 * 3600) is None
+    # Gap/lag set already past boundary at fetch: short reuse only.
+    store_candles(entries, "EURUSD", "HOUR_4", h4c, t0 + 5 * 3600)
+    assert (entries["EURUSD|HOUR_4"]["expires_at"]
+            == t0 + 5 * 3600 + CACHE_MIN_REUSE_SECONDS["HOUR_4"])
+    # Unparsable timestamp: bounded fallback TTL, never forever.
+    bad = [dict(c, t="") for c in daily]
+    store_candles(entries, "EURUSD", "DAY", bad, t0)
+    assert (entries["EURUSD|DAY"]["expires_at"]
+            == t0 + CACHE_FALLBACK_TTL_SECONDS["DAY"])
+    # Corrupt/short cache entries are misses, never bad data.
+    entries["GBPUSD|DAY"] = {"expires_at": t0 + 99999, "candles": [{"o": 1}]}
+    assert cached_candles(entries, "GBPUSD", "DAY", t0) is None
+    save_candle_cache("/tmp/capital_candle_cache_selftest.json", entries, t0)
+    assert load_candle_cache("/tmp/capital_candle_cache_selftest.json")
+    print("self-test candle cache ok: boundary expiry, gap reuse, fallback")
+    # Call budget at 5-min cadence (38 epics): normal run 77 calls,
+    # 4H-boundary run 115, DAY+4H boundary run 153 worst case.
+    assert 1 + 2 * len(EPICS) == 77 and 1 + 4 * len(EPICS) == 153
+    print("self-test call budget ok: 77 normal / 115 4H / 153 worst per run")
+    # 429 aborts as CapitalRateLimited; network errors skip cleanly.
+    import io
+    os.environ.update({"CAPITAL_IDENTIFIER": "x", "CAPITAL_KEY_PASSWORD": "y"})
+    cap = Capital("demo")
+    real_urlopen = urllib.request.urlopen
+    try:
+        def raise_429(req, timeout=None):
+            raise urllib.error.HTTPError(
+                req.full_url, 429, "Too Many", {}, io.BytesIO(b"slow down"))
+        urllib.request.urlopen = raise_429
+        try:
+            cap.quote("EURUSD")
+            raise AssertionError("429 not raised")
+        except CapitalRateLimited:
+            pass
+        def raise_net(req, timeout=None):
+            raise urllib.error.URLError("timed out")
+        urllib.request.urlopen = raise_net
+        try:
+            cap.quote("EURUSD")
+            raise AssertionError("network error not raised")
+        except CapitalRateLimited:
+            raise AssertionError("network error mislabelled as 429")
+        except SystemExit:
+            pass
+    finally:
+        urllib.request.urlopen = real_urlopen
+    print("self-test 429/network handling ok")
     print("self-test OK")
 
 
