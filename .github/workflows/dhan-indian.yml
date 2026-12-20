@@ -9,22 +9,32 @@
 # https://raw.githubusercontent.com/calvindmello92/intraday-screener/dhan-results/dhan_scan_result.json
 # Result JSON is sanitized (no secrets/account/token) but repo is public,
 # so picks/prices in it are public too.
+#
+# Delay fix: cron fires every 5 min 09:15-11:30 IST. The script decides
+# full vs fast by minute + cache age: FULL universe scan (~2 min) at
+# 09:15/09:30 then every 15 min, caching a shortlist state file
+# (dhan_state.json, Actions cache only, never published); FAST runs on
+# the 5-min marks between re-check only those cached symbols (fresh
+# candles/quote/depth/option-chain premium, ~1 min), so a retest
+# trigger is caught within ~5 min instead of up to 15.
 name: Dhan Indian Scan
 
 on:
   schedule:
-    # IST = UTC+5:30. Observe 09:15, entry scans 09:30-11:30 IST Mon-Fri.
+    # IST = UTC+5:30. Every 5 min, 09:15-11:30 IST Mon-Fri.
     # Script itself guards windows/holidays and generates NO token outside
     # scan windows, so a lagged/extra run cannot invalidate anything.
-    - cron: "45 3 * * 1-5"        # 09:15 IST observe shortlist
-    - cron: "0,15,30,45 4-5 * * 1-5"  # 09:30-11:15 IST
-    - cron: "0 6 * * 1-5"         # 11:30 IST last entry scan
+    - cron: "45,50,55 3 * * 1-5"  # 09:15, 09:20, 09:25 IST
+    - cron: "*/5 4-5 * * 1-5"     # 09:30-11:25 IST every 5 min
+    - cron: "0 6 * * 1-5"         # 11:30 IST last scan
   workflow_dispatch: {}   # manual test — WARNING: generates token,
                           # invalidates Muse Dhan token
 
 permissions:
   contents: write
 
+# Serial, never parallel: each run generates a token that invalidates
+# the previous one, so overlapping runs would kill each other's session.
 concurrency:
   group: dhan-indian-scan
   cancel-in-progress: false
@@ -32,7 +42,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -40,11 +50,13 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Scrip master (38MB public file) + dedupe state between runs.
+      # Scrip master (38MB public file) + shortlist state + dedupe state
+      # between runs. dhan_state.json is what fast runs re-check.
       - uses: actions/cache@v4
         with:
           path: |
             dhan_scrip_master_detailed.csv
+            dhan_state.json
             dhan_alerted.json
           key: dhan-scan-${{ github.run_id }}
           restore-keys: |
@@ -58,6 +70,8 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           RESULT_FILE: dhan_scan_result.json
+          STATE_FILE: dhan_state.json
+          ALERTED_FILE: dhan_alerted.json
         run: python dhan_github_scan.py
 
       - name: Publish result to dhan-results branch
