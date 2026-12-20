@@ -9,8 +9,14 @@ so no computer needs to be on daily.
 - READ-ONLY market data. This script contains NO order/trade code.
   Calvin places every order manually in Capital.com.
 - Polling, not tick streaming: each run logs in, fetches completed
-  DAY / HOUR_4 / HOUR candles for majors + gold, checks Calvin's
-  BOS + retest (main) and London-NY session sweep setups, then exits.
+  DAY / HOUR_4 / HOUR candles for forex majors, top liquid crypto
+  and core commodities, checks Calvin's BOS + retest (main) and
+  London-NY session sweep (majors+gold only) setups, then exits.
+  Weekend/holiday: crypto only (forex/commodities closed).
+  Majors+gold remain the live best-pick tier for Calvin's first 10
+  trades; a qualifying crypto/commodity setup alerts as an urgent
+  CANDIDATE — Capital has no real traded volume, so Kai must
+  cross-check OKX/Yahoo volume + news in chat before any live order.
 - Silent when nothing qualifies. Telegram alert only on a qualifying
   setup, in the agreed urgent format. News/calendar is NOT checked
   here (labelled in the alert) — check events before entering.
@@ -37,13 +43,59 @@ import os
 import sys
 import urllib.request
 import urllib.error
+import time
 from datetime import datetime, timezone, timedelta
 
 LIVE_REST = "https://api-capital.backend-capital.com/api/v1"
 DEMO_REST = "https://demo-api-capital.backend-capital.com/api/v1"
-EPICS = ["EURUSD", "GBPUSD", "USDJPY", "USDCHF",
-         "AUDUSD", "USDCAD", "NZDUSD", "GOLD"]
-NAMES = {"GOLD": "Gold"}
+# Universe (epics verified against Capital.com market list 2026-12-20;
+# a wrong/renamed epic only skips that instrument, never breaks the run)
+FOREX_EPICS = ["EURUSD", "GBPUSD", "USDJPY", "USDCHF",
+               "AUDUSD", "USDCAD", "NZDUSD"]
+CRYPTO_EPICS = ["BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "DOGEUSD",
+                "ADAUSD", "LINKUSD", "AVAXUSD", "DOTUSD", "LTCUSD",
+                "BCHUSD", "NEARUSD", "UNIUSD", "ATOMUSD", "FILUSD",
+                "INJUSD", "XLMUSD", "TRXUSD", "SUIUSD", "HBARUSD"]
+COMMODITY_EPICS = ["GOLD", "SILVER", "OIL_CRUDE", "OIL_BRENT",
+                   "NATURALGAS", "COPPER", "PLATINUM", "PALLADIUM",
+                   "WHEAT", "CORN", "SOYBEAN"]
+EPICS = FOREX_EPICS + CRYPTO_EPICS + COMMODITY_EPICS
+ASSET_CLASS = {**{e: "forex" for e in FOREX_EPICS},
+               **{e: "crypto" for e in CRYPTO_EPICS},
+               **{e: "commodity" for e in COMMODITY_EPICS}}
+# Live best-pick tier (first 10 trades): majors + gold only.
+BEST_TIER = set(FOREX_EPICS) | {"GOLD"}
+NAMES = {
+    "EURUSD": "EUR/USD", "GBPUSD": "GBP/USD", "USDJPY": "USD/JPY",
+    "USDCHF": "USD/CHF", "AUDUSD": "AUD/USD", "USDCAD": "USD/CAD",
+    "NZDUSD": "NZD/USD",
+    "BTCUSD": "BTC/USD", "ETHUSD": "ETH/USD", "SOLUSD": "SOL/USD",
+    "XRPUSD": "XRP/USD", "DOGEUSD": "DOGE/USD", "ADAUSD": "ADA/USD",
+    "LINKUSD": "LINK/USD", "AVAXUSD": "AVAX/USD", "DOTUSD": "DOT/USD",
+    "LTCUSD": "LTC/USD", "BCHUSD": "BCH/USD", "NEARUSD": "NEAR/USD",
+    "UNIUSD": "UNI/USD", "ATOMUSD": "ATOM/USD", "FILUSD": "FIL/USD",
+    "INJUSD": "INJ/USD", "XLMUSD": "XLM/USD", "TRXUSD": "TRX/USD",
+    "SUIUSD": "SUI/USD", "HBARUSD": "HBAR/USD",
+    "GOLD": "Gold", "SILVER": "Silver", "OIL_CRUDE": "Oil - Crude (WTI)",
+    "OIL_BRENT": "Oil - Brent", "NATURALGAS": "Natural Gas",
+    "COPPER": "Copper", "PLATINUM": "Platinum",
+    "PALLADIUM": "Palladium", "WHEAT": "Wheat", "CORN": "Corn",
+    "SOYBEAN": "Soybean",
+}
+# OKX spot symbol for Kai-side real-volume cross-check (crypto; gold/
+# silver via OKX swaps). Other commodities: Yahoo futures volume check.
+OKX_SYMBOL = {e: e[:-3] + "-USDT" for e in CRYPTO_EPICS}
+OKX_SYMBOL.update({"GOLD": "XAU-USDT-SWAP", "SILVER": "XAG-USDT-SWAP"})
+# Forex/commodity closed dates (crypto still scans): Christmas/New Year.
+HOLIDAYS = {"2026-12-25", "2027-01-01"}
+
+
+def asset_class(epic):
+    return ASSET_CLASS.get(epic, "forex")
+
+
+def display_name(epic):
+    return NAMES.get(epic, epic)
 RISK_NOTE = "Risk 3-6 AED, size manually in Capital.com (units, not lots)."
 
 
@@ -62,6 +114,7 @@ class Capital:
         self.cst = self.token = None
 
     def _req(self, method, path, body=None, auth=True):
+        time.sleep(0.12)  # pace ~150 calls/run under Capital rate limits
         headers = {"X-CAP-API-KEY": self.api_key,
                    "Content-Type": "application/json"}
         if auth and self.cst:
@@ -162,7 +215,7 @@ def swings(candles, left=2, right=2):
 
 # ---------- Setup evaluation (Calvin's saved rules) ----------
 def evaluate(epic, daily, h4, h1, bid, ask, now_utc=None):
-    """Return qualifying setup dict or None. Majors+gold only universe."""
+    """Return qualifying setup dict or None (any asset class)."""
     if len(daily) < 55 or len(h4) < 60 or len(h1) < 30:
         return None
     now_utc = now_utc or datetime.now(timezone.utc)
@@ -227,7 +280,10 @@ def evaluate(epic, daily, h4, h1, bid, ask, now_utc=None):
             return
         sign = 1 if direction == "BUY" else -1
         candidates.append({
-            "epic": epic, "name": NAMES.get(epic, epic[:3] + "/" + epic[3:]),
+            "epic": epic, "name": display_name(epic),
+            "asset_class": asset_class(epic),
+            "alert_tier": ("best" if epic in BEST_TIER else "candidate"),
+            "okx_symbol": OKX_SYMBOL.get(epic),
             "kind": kind, "direction": direction, "entry": entry,
             "bid": bid, "ask": ask, "spread": spread,
             "sl": invalidation,
@@ -239,7 +295,9 @@ def evaluate(epic, daily, h4, h1, bid, ask, now_utc=None):
                 "rsi_band": True, "momentum_1h_agrees": True,
                 "not_stretched": True, "room_r": round(room_r, 2),
                 "spread_gate": True, "news_checked": False,
-                "forex_volume": "n/a",
+                "volume": ("n/a" if asset_class(epic) == "forex"
+                           else "capital_n/a_volume_check_required"),
+                "volume_checked": False,
             },
             "score": 80 + min(room_r, 3) * 5,
         })
@@ -292,7 +350,8 @@ def evaluate(epic, daily, h4, h1, bid, ask, now_utc=None):
             break
 
     # 2) London-NY session sweep, 16:00-20:00 Dubai = 12:00-16:00 UTC
-    if 12 <= now_utc.hour < 16 and len(h1) > 30:
+    #    Majors+gold only (saved plan); crypto/commodity = BOS only.
+    if epic in BEST_TIER and 12 <= now_utc.hour < 16 and len(h1) > 30:
         base = h1[:-3]
         s_hi, s_lo = swings(base)
         recent = h1[-3:]
@@ -336,7 +395,7 @@ def write_result(path, status, pairs, best, now, env,
                  telegram_sent=False):
     dubai = now.astimezone(timezone(timedelta(hours=4)))
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "source": "capital.com",
         "env": env,
         "status": status,  # setup | no_setup | error
@@ -350,7 +409,10 @@ def write_result(path, status, pairs, best, now, env,
         "telegram_sent": bool(telegram_sent),
         "error": _sanitize(error) if error else None,
         "news_checked": False,
+        "volume_checked": False,
         "forex_volume": "n/a",
+        "universe": {"forex": FOREX_EPICS, "crypto": CRYPTO_EPICS,
+                     "commodity": COMMODITY_EPICS},
     }
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
@@ -364,7 +426,10 @@ def pair_row(epic, bid=None, ask=None, h4=None, verdict="no_setup",
              error=None):
     row = {
         "epic": epic,
-        "name": NAMES.get(epic, epic[:3] + "/" + epic[3:]),
+        "name": display_name(epic),
+        "asset_class": asset_class(epic),
+        "alert_tier": "best" if epic in BEST_TIER else "candidate",
+        "okx_symbol": OKX_SYMBOL.get(epic),
         "bid": bid, "ask": ask,
         "spread": (ask - bid) if bid is not None and ask is not None else None,
         "rsi_4h": round(rsi([c["c"] for c in h4]), 1) if h4 else None,
@@ -380,15 +445,26 @@ def fmt(x):
 
 
 def alert_text(s, env):
+    candidate = s.get("alert_tier") == "candidate"
+    head = ("✅ URGENT CANDIDATE — VOLUME/NEWS CHECK BEFORE ORDER ✅\n"
+            if candidate else
+            "✅ URGENT — TAKE ORDER CHECK NOW ✅\n")
+    vol_line = (
+        "Capital volume n/a — Kai must cross-check real volume "
+        f"({s.get('okx_symbol') or 'Yahoo futures'} >=1.0x aligned) + news "
+        "in Muse chat before any live order. Outside majors/gold "
+        "first-10 focus: candidate, smaller/paper unless checks pass.\n"
+        if candidate else
+        "Forex volume n/a. ")
+    shelf_txt = f" to shelf {fmt(s['shelf'])}" if s["shelf"] else ""
     return (
-        "✅ URGENT — TAKE ORDER CHECK NOW ✅\n"
-        f"{s['name']} {s['direction']} — {s['kind']} (Capital.com {env} data)\n"
-        f"Entry ~{fmt(s['entry'])} (bid {fmt(s['bid'])} / ask {fmt(s['ask'])}, "
-        f"spread {fmt(s['spread'])})\n"
-        f"SL {fmt(s['sl'])} | TP1 {fmt(s['tp1'])} (1.5R) | TP2 {fmt(s['tp2'])} (2.5R)\n"
-        f"{s['note']} | RSI4H {s['rsi']:.0f} | room {s['room_r']:.1f}R"
-        + (f" to shelf {fmt(s['shelf'])}" if s["shelf"] else "") + "\n"
-        "Forex volume n/a. News/calendar NOT checked by this scan — "
+        head +
+        f"{s['name']} {s['direction']} — {s['kind']} (Capital.com {env} data)\n" +
+        f"Entry ~{fmt(s['entry'])} (bid {fmt(s['bid'])} / ask {fmt(s['ask'])}, " +
+        f"spread {fmt(s['spread'])})\n" +
+        f"SL {fmt(s['sl'])} | TP1 {fmt(s['tp1'])} (1.5R) | TP2 {fmt(s['tp2'])} (2.5R)\n" +
+        f"{s['note']} | RSI4H {s['rsi']:.0f} | room {s['room_r']:.1f}R{shelf_txt}\n" +
+        vol_line + "News/calendar NOT checked by this scan — "
         "check events (no entry 30m before/after high-impact) before ordering.\n"
         f"{RISK_NOTE} Candidate from screener rules, check chart/spread first."
     )
@@ -425,8 +501,14 @@ def main():
 
     now = datetime.now(timezone.utc)
     env = os.environ.get("CAPITAL_ENV", "demo").lower()
-    if now.weekday() >= 5:
-        print("Weekend — forex closed, silent exit.")
+    dubai_date = now.astimezone(timezone(timedelta(hours=4))).strftime("%Y-%m-%d")
+    crypto_only = now.weekday() >= 5 or dubai_date in HOLIDAYS
+    requested = [e.strip().upper() for e in args.epics.split(",") if e.strip()]
+    epics = [e for e in requested
+             if not crypto_only or asset_class(e) == "crypto"]
+    if crypto_only:
+        print("Weekend/holiday — forex/commodities closed, crypto only.")
+    if not epics:
         write_result(args.result_file, "no_setup", [], None, now, env,
                      session_ok=False, error="weekend_closed")
         return
@@ -438,7 +520,9 @@ def main():
                      session_ok=False, error=str(e))
         raise
     print(f"Capital.com session OK ({env}, read-only). "
-          f"Scanning majors+gold {now:%Y-%m-%d %H:%M} UTC")
+          f"Scanning {len(epics)} instruments "
+          f"({'crypto only' if crypto_only else 'forex+crypto+commodities'}) "
+          f"{now:%Y-%m-%d %H:%M} UTC")
 
     dedupe_path = os.environ.get("DEDUPE_FILE", "capital_alerted.json")
     try:
@@ -447,7 +531,7 @@ def main():
         seen = set()
 
     setups, pairs = [], []
-    for epic in [e.strip().upper() for e in args.epics.split(",") if e.strip()]:
+    for epic in epics:
         try:
             daily = cap.candles(epic, "DAY")
             h4 = cap.candles(epic, "HOUR_4")
@@ -473,8 +557,10 @@ def main():
                      session_ok=True)
         print("No qualifying setup — silent, no alert.")
         return
-    # One currency theme / single best: highest score only.
-    best = max(setups, key=lambda s: s["score"])
+    # Single best only, one theme: majors+gold tier beats any
+    # crypto/commodity candidate; within a tier, highest score.
+    best_tier = [s for s in setups if s["alert_tier"] == "best"]
+    best = max(best_tier or setups, key=lambda s: s["score"])
     key = (f"{now:%Y-%m-%d}|{best['epic']}|{best['direction']}|"
            f"{best['kind']}|{best['entry']:.4g}")
     telegram_sent = False
@@ -559,6 +645,21 @@ def self_test():
     assert payload["best_setup"]["checks"]["news_checked"] is False
     print("self-test result JSON ok:", payload["generated_at_utc"],
           payload["generated_at_dubai"])
+    # Crypto candidate: same BOS shape, candidate tier, volume gate open,
+    # session sweep must NOT fire for crypto even in sweep window.
+    sweep_time = datetime(2026, 12, 21, 13, 0, tzinfo=timezone.utc)
+    sc = evaluate("BTCUSD", daily, h4, h1, 1.1014, 1.1018, sweep_time)
+    assert sc and sc["asset_class"] == "crypto", sc
+    assert sc["alert_tier"] == "candidate" and sc["name"] == "BTC/USD", sc
+    assert sc["okx_symbol"] == "BTC-USDT", sc
+    assert sc["checks"]["volume"] == "capital_n/a_volume_check_required", sc
+    assert "CANDIDATE" in alert_text(sc, "live")
+    assert display_name("LINKUSD") == "LINK/USD"
+    assert display_name("OIL_BRENT") == "Oil - Brent"
+    assert asset_class("SILVER") == "commodity"
+    assert len(EPICS) == len(set(EPICS)) == 38, EPICS
+    print("self-test crypto candidate ok:", sc["name"], sc["alert_tier"],
+          "universe", len(EPICS))
     print("self-test OK")
 
 
