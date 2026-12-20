@@ -17,6 +17,8 @@ PE = PDL breakdown + retest below VWAP, sellers in control.
 Volume pace above last-1-week average, Nifty regime block, gap rules,
 extension cap, ATR stop check, score >= 65. Observe shortlist
 09:15-09:45 IST (no entry), entry window 09:45-11:30 IST.
+Sector strength confluence (shadow tag/score, no hard block): sector
+index day change vs Nifty, constituent-median fallback, breadth.
 Top pick gets Dhan option-chain ATM premium/SL/TP estimate, lot size,
 premium outlay and risk vs caps (premium <= Rs25,000, risk <= Rs3,000).
 
@@ -75,6 +77,83 @@ PREMIUM_CAP = 25000
 RISK_CAP = 3000
 
 FO_LIST = ["360ONE","ABB","ABCAPITAL","ABFRL","ACC","ACUTAAS","ADANIENSOL","ADANIENT","ADANIGREEN","ADANIPORTS","ADANIPOWER","ALKEM","AMBUJACEM","ANGELONE","APARINDS","APLAPOLLO","APOLLOHOSP","APOLLOTYRE","ASHOKLEY","ASIANPAINT","ASTRAL","ATGL","AUROPHARMA","AUBANK","AXISBANK","BAJAJ-AUTO","BAJFINANCE","BAJAJFINSV","BALKRISIND","BANDHANBNK","BANKBARODA","BATAINDIA","BEL","BERGEPAINT","BHARATFORG","BHARTIARTL","BHEL","BIOCON","BLUESTARCO","BOSCHLTD","BPCL","BRITANNIA","BSE","CAMS","CANBK","CDSL","CGPOWER","CHAMBLFERT","CHOLAFIN","CIPLA","COALINDIA","COFORGE","COLPAL","CONCOR","COROMANDEL","CROMPTON","CUMMINSIND","CYIENT","DABUR","DALBHARAT","DEEPAKNTR","DELHIVERY","DIVISLAB","DIXON","DLF","DMART","DRREDDY","EICHERMOT","ETERNAL","EXIDEIND","FEDERALBNK","FORTIS","GAIL","GLENMARK","GMRAIRPORT","GODREJCP","GODREJPROP","GRANULES","GRASIM","HAL","HAVELLS","HCLTECH","HDFCAMC","HDFCBANK","HDFCLIFE","HEROMOTOCO","HINDALCO","HINDUNILVR","HINDZINC","HUDCO","ICICIBANK","ICICIGI","ICICIPRULI","IDEA","IDFCFIRSTB","IEX","IGL","IIFL","INDHOTEL","INDIAMART","INDIGO","INDUSINDBK","INDUSTOWER","INFY","IOC","IPCALAB","IRCTC","IRFC","ITC","JINDALSTEL","JIOFIN","JKCEMENT","JSWENERGY","JSWSTEEL","JUBLFOOD","KAYNES","KEI","KFINTECH","KOTAKBANK","KPITTECH","LALPATHLAB","LAURUSLABS","LICHSGFIN","LICI","LLOYDSME","LT","LTF","LTIM","LUPIN","M&M","M&MFIN","MANAPPURAM","MANKIND","MARICO","MARUTI","MASTEK","MAXHEALTH","MCX","MFSL","MGL","MOTHERSON","MPHASIS","MRF","MUTHOOTFIN","NATIONALUM","NAUKRI","NBCC","NCC","NESTLEIND","NHPC","NMDC","NTPC","OBEROIRLTY","OFSS","OIL","ONGC","PAGEIND","PATANJALI","PAYTM","PEL","PERSISTENT","PETRONET","PFC","PGEL","PHOENIXLTD","PIDILIT","PIIND","PNB","PNBHOUSING","POLICYBZR","POLYCAB","POWERGRID","POWERINDIA","PRESTIGE","PTC","PVRINOX","RAMCOCEM","RBLBANK","RECLTD","RELIANCE","SAIL","SAMMAANCAP","SBICARD","SBILIFE","SBIN","SHREECEM","SHRIRAMFIN","SIEMENS","SJVN","SONACOMS","SRF","STARHEALTH","SUNPHARMA","SUPREMEIND","SUZLON","SWIGGY","SYNGENE","TATACHEM","TATACOMM","TATACONSUM","TATAELXSI","TATAMOTORS","TATAPOWER","TATASTEEL","TATATECH","TCS","TECHM","TITAN","TORNTPHARM","TORNTPOWER","TRENT","TVSMOTOR","UBL","ULTRACEMCO","UNIONBANK","UNITDSPR","UPL","VBL","VEDL","VOLTAS","WIPRO","YESBANK","ZENTEC","ZYDUSLIFE"]
+
+# Sector strength confluence (Calvin 2026-12-20, shadow only): stock +
+# sector + Nifty aligned. Sector day change from Dhan sector index
+# (daily prev close + live quote) where an index exists, else median
+# day change of F&O constituents in the sector. Score/tag only --
+# NO hard block and NO main-score change until paper journal proves it.
+SECTOR_GROUPS = {
+    "BANK": "AUBANK AXISBANK BANDHANBNK BANKBARODA CANBK FEDERALBNK HDFCBANK ICICIBANK IDFCFIRSTB INDUSINDBK KOTAKBANK PNB RBLBANK SBIN UNIONBANK YESBANK",
+    "FINANCE": "360ONE ABCAPITAL BAJFINANCE BAJAJFINSV CHOLAFIN HDFCAMC HDFCLIFE ICICIGI ICICIPRULI IIFL JIOFIN LICHSGFIN LICI LTF M&MFIN MANAPPURAM MFSL MUTHOOTFIN PEL PNBHOUSING POLICYBZR SAMMAANCAP SBICARD SBILIFE SHRIRAMFIN",
+    "CAPMARKET": "ANGELONE BSE CAMS CDSL IEX KFINTECH MCX PAYTM",
+    "IT": "COFORGE CYIENT HCLTECH INFY KPITTECH LTIM MASTEK MPHASIS OFSS PERSISTENT TATAELXSI TATATECH TCS TECHM WIPRO",
+    "PHARMA": "ALKEM AUROPHARMA BIOCON CIPLA DIVISLAB DRREDDY GLENMARK GRANULES IPCALAB LAURUSLABS LUPIN MANKIND SUNPHARMA SYNGENE TORNTPHARM ZYDUSLIFE",
+    "HEALTHCARE": "APOLLOHOSP FORTIS LALPATHLAB MAXHEALTH STARHEALTH",
+    "AUTO": "APOLLOTYRE ASHOKLEY BAJAJ-AUTO BALKRISIND BHARATFORG BOSCHLTD EICHERMOT EXIDEIND HEROMOTOCO M&M MARUTI MOTHERSON MRF SONACOMS TATAMOTORS TVSMOTOR",
+    "METAL": "HINDALCO HINDZINC JINDALSTEL JSWSTEEL LLOYDSME NATIONALUM NMDC SAIL TATASTEEL VEDL",
+    "FMCG": "BRITANNIA COLPAL DABUR GODREJCP HINDUNILVR ITC MARICO NESTLEIND PATANJALI TATACONSUM UBL UNITDSPR VBL",
+    "REALTY": "DLF GODREJPROP NBCC OBEROIRLTY PHOENIXLTD PRESTIGE",
+    "ENERGY": "ADANIGREEN ATGL ADANIPOWER BPCL COALINDIA GAIL IGL IOC JSWENERGY MGL NHPC NTPC OIL ONGC PETRONET POWERGRID PTC RELIANCE SJVN SUZLON TATAPOWER TORNTPOWER",
+    "INFRA": "ACC ADANIENSOL ADANIENT ADANIPORTS AMBUJACEM APLAPOLLO ASTRAL CGPOWER CONCOR CUMMINSIND DALBHARAT GMRAIRPORT GRASIM HUDCO INDIGO IRCTC IRFC JKCEMENT KEI LT NCC PFC POLYCAB POWERINDIA RAMCOCEM RECLTD SHREECEM SIEMENS ULTRACEMCO",
+    "DEFENCE": "BEL HAL ZENTEC",
+    "CAPGOODS": "ABB APARINDS BHEL BLUESTARCO CROMPTON DIXON HAVELLS KAYNES PGEL VOLTAS",
+    "CHEMICAL": "ACUTAAS CHAMBLFERT COROMANDEL DEEPAKNTR PIIND SRF TATACHEM UPL",
+    "CONSUMER": "ABFRL ASIANPAINT BATAINDIA BERGEPAINT DELHIVERY DMART ETERNAL INDHOTEL JUBLFOOD PAGEIND PIDILIT SUPREMEIND SWIGGY TITAN TRENT",
+    "MEDIA_TELECOM": "BHARTIARTL IDEA INDIAMART INDUSTOWER NAUKRI PVRINOX TATACOMM",
+}
+SECTOR_MAP = {s: sec for sec, syms in SECTOR_GROUPS.items()
+              for s in syms.split()}
+# Sector -> Dhan scrip-master INDEX underlying symbol (None = no clean
+# index, constituent-median day change is the source, labelled as such).
+SECTOR_INDEX = {
+    "BANK": "BANKNIFTY", "FINANCE": "FINNIFTY",
+    "CAPMARKET": "Nifty Capital Mkt", "IT": "NIFTYIT",
+    "PHARMA": "NIFTY PHARMA", "HEALTHCARE": "NIFTY HEALTHCARE",
+    "AUTO": "NIFTY AUTO", "METAL": "NIFTY METAL", "FMCG": "NIFTY FMCG",
+    "REALTY": "NIFTY REALTY", "ENERGY": "NIFTY ENERGY",
+    "INFRA": "NIFTYINFRA", "DEFENCE": "NIFTY IND DEFENCE",
+    "CAPGOODS": "NIFTY INDIA MFG", "CHEMICAL": None,
+    "CONSUMER": "NIFTY CONSUMPTION", "MEDIA_TELECOM": None,
+}
+
+
+def sector_context(sym, direction, sector_ch, nifty_ch, source=None,
+                   breadth_up_pct=None):
+    """Confluence score 0-5 + shadow tag. CE wants sector up and at
+    least keeping pace with Nifty; PE mirror. Never blocks a pick."""
+    sector = SECTOR_MAP.get(sym)
+    out = {"sector": sector, "sector_index": SECTOR_INDEX.get(sector),
+           "sector_day_ch_pct": (round(sector_ch, 2)
+                                 if sector_ch is not None else None),
+           "sector_vs_nifty_pct": (round(sector_ch - nifty_ch, 2)
+                                   if sector_ch is not None else None),
+           "sector_breadth_up_pct": breadth_up_pct,
+           "sector_source": source, "sector_score": None,
+           "sector_aligned": None, "sector_shadow": "SECTOR-N/A"}
+    if sector_ch is None or direction not in ("CE", "PE"):
+        return out
+    sign = 1 if direction == "CE" else -1
+    abs_dir = sign * sector_ch
+    rel = sign * (sector_ch - nifty_ch)
+    score = (2 if abs_dir > 0.2 else 1 if abs_dir > 0 else 0)
+    score += (2 if rel > 0.3 else 1 if rel > 0 else 0)
+    if breadth_up_pct is not None:
+        aligned_breadth = (breadth_up_pct if direction == "CE"
+                           else 100 - breadth_up_pct)
+        score += 1 if aligned_breadth >= 60 else 0
+    out["sector_score"] = score
+    if abs_dir > 0 and rel >= -0.1:
+        out["sector_aligned"] = True
+        out["sector_shadow"] = "SECTOR-ALIGNED"
+    elif abs_dir < -0.2 or rel < -0.5:
+        out["sector_aligned"] = False
+        out["sector_shadow"] = "SECTOR-AGAINST"
+    else:
+        out["sector_aligned"] = False
+        out["sector_shadow"] = "SECTOR-NEUTRAL"
+    return out
+
 
 
 def _secret_values():
@@ -463,7 +542,9 @@ def instrument_map():
                     and r["INSTRUMENT"] == "EQUITY":
                 equities[sym] = {"security_id": int(r["SECURITY_ID"]),
                                  "segment": "NSE_EQ", "instrument": "EQUITY"}
-            elif r["INSTRUMENT"] == "INDEX" and sym in ("NIFTY", "BANKNIFTY"):
+            elif r["INSTRUMENT"] == "INDEX" and sym in (
+                    {"NIFTY", "BANKNIFTY"}
+                    | {v for v in SECTOR_INDEX.values() if v}):
                 equities[sym] = {"security_id": int(r["SECURITY_ID"]),
                                  "segment": "IDX_I", "instrument": "INDEX"}
             elif r["EXCH_ID"] == "NSE" and r["INSTRUMENT"] in ("FUTSTK", "FUTIDX"):
@@ -788,12 +869,116 @@ def base_result(now_ist, status):
             "generated_at_dubai": now_ist.astimezone(DUBAI).isoformat(),
             "status": status, "session_ok": False, "profile": None,
             "mode": None, "cache_age_sec": None, "symbols_cached": 0,
-            "nifty": None, "shortlist": [], "picks": [],
+            "nifty": None, "sectors": {}, "shortlist": [], "picks": [],
             "best_setup": None, "alert_key": None,
             "telegram_sent": False, "error": None,
             "news_checked": False,
             "note": "simplified GitHub core scan; Kai rechecks news/"
                     "location/live premium before any alert here"}
+
+
+def _median(vals):
+    vals = sorted(vals)
+    if not vals:
+        return None
+    mid = len(vals) // 2
+    return vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2
+
+
+def sector_day_changes(client, imap, ok, today, frm_d, to, quotes):
+    """{sector: {day_ch_pct, source, breadth_up_pct, index, prev_close,
+    info}} from Dhan sector index (daily prev close + live quote ltp;
+    quote ohlc.close is last close, not prev, so daily is required),
+    constituent-median fallback. ok: {sym: (info, daily, intra)}."""
+    # Constituent day changes + breadth (also the fallback source).
+    by_sector = {}
+    for sym, (_info, daily, intra) in ok.items():
+        sec = SECTOR_MAP.get(sym)
+        if not sec or len(daily) < 2 or not intra:
+            continue
+        prev = daily[-2] if daily[-1]["ts"].date() == today else daily[-1]
+        if prev["close"]:
+            by_sector.setdefault(sec, []).append(
+                (intra[-1]["close"] - prev["close"]) / prev["close"] * 100)
+    out = {}
+    index_secs = {sec: idx for sec, idx in SECTOR_INDEX.items() if idx}
+
+    def fetch_index(item):
+        sec, idx = item
+        info = imap.get(idx)
+        if not info:
+            return sec, None
+        try:
+            daily = client.candles("historical", info, frm_d, to)
+            if len(daily) < 2:
+                return sec, None
+            prev = daily[-2] if daily[-1]["ts"].date() == today else daily[-1]
+            last = daily[-1]["close"]
+            return sec, {"info": info, "prev_close": prev["close"],
+                         "last_daily_close": last}
+        except Exception:
+            return sec, None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        fetched = dict(pool.map(fetch_index, index_secs.items()))
+    for sec in SECTOR_GROUPS:
+        changes = by_sector.get(sec) or []
+        breadth = (round(100 * sum(1 for c in changes if c > 0)
+                         / len(changes)) if changes else None)
+        entry = {"index": SECTOR_INDEX.get(sec), "breadth_up_pct": breadth,
+                 "constituents": len(changes), "day_ch_pct": None,
+                 "source": None, "info": None, "prev_close": None}
+        got = fetched.get(sec)
+        if got and got["prev_close"]:
+            ltp = None
+            q = quotes.get("__sector__" + sec) or {}
+            if q.get("last_price"):
+                ltp = float(q["last_price"])
+            curr = ltp or got["last_daily_close"]
+            entry.update({
+                "day_ch_pct": round((curr - got["prev_close"])
+                                    / got["prev_close"] * 100, 2),
+                "source": f"Dhan index {SECTOR_INDEX[sec]}",
+                "info": got["info"], "prev_close": got["prev_close"]})
+        elif changes:
+            entry.update({"day_ch_pct": round(_median(changes), 2),
+                          "source": "constituent median (F&O sector)"})
+        out[sec] = entry
+    return out
+
+
+def attach_sector(rows, sector_data, nifty_ch, is_pick=True):
+    """Add sector confluence fields in place. Shadow only: main score,
+    selection and alerting are unchanged."""
+    for r in rows:
+        sec = SECTOR_MAP.get(r["symbol"])
+        data = (sector_data or {}).get(sec) or {}
+        if is_pick:
+            direction = "CE" if r["direction"].endswith("CE") else "PE"
+        else:  # shortlist watch side
+            watch = " ".join(r.get("watch") or [])
+            direction = "CE" if "CE" in watch else "PE" if "PE" in watch else None
+        ctx = sector_context(r["symbol"], direction,
+                             data.get("day_ch_pct"), nifty_ch,
+                             source=data.get("source"),
+                             breadth_up_pct=data.get("breadth_up_pct"))
+        r.update(ctx)
+        if is_pick and isinstance(r.get("checks"), dict):
+            r["checks"]["sector_aligned"] = ctx["sector_aligned"]
+            r["checks"]["sector_shadow"] = ctx["sector_shadow"]
+    return rows
+
+
+def sector_summary(sector_data, nifty_ch):
+    return {sec: {"index": d.get("index"),
+                  "day_ch_pct": d.get("day_ch_pct"),
+                  "vs_nifty_pct": (round(d["day_ch_pct"] - nifty_ch, 2)
+                                   if d.get("day_ch_pct") is not None
+                                   else None),
+                  "breadth_up_pct": d.get("breadth_up_pct"),
+                  "source": d.get("source")}
+            for sec, d in (sector_data or {}).items()}
+
 
 
 def scan(now_ist, observe):
@@ -847,6 +1032,13 @@ def scan(now_ist, observe):
         for sym, (info, _, _) in ok.items():
             mapping.setdefault(info["segment"], []).append(info["security_id"])
             id2sym[(info["segment"], info["security_id"])] = sym
+        for sec, idx in SECTOR_INDEX.items():
+            info = imap.get(idx) if idx else None
+            if info:
+                mapping.setdefault(info["segment"], []).append(
+                    info["security_id"])
+                id2sym[(info["segment"], info["security_id"])] = \
+                    "__sector__" + sec
         out = client.quote_batch(mapping)
         for seg, rows in (out.get("data") or {}).items():
             for sid, q in rows.items():
@@ -874,7 +1066,16 @@ def scan(now_ist, observe):
             results.append(pick)
     if observe:
         results = near
-    return client, profile, nifty, results, len(ok), near, ok, nifty_cache
+    try:
+        sector_data = sector_day_changes(client, imap, ok, today,
+                                         frm_d, to, quotes)
+    except Exception:
+        sector_data = {}
+    attach_sector(results, sector_data, nifty_ch, is_pick=not observe)
+    if not observe:
+        attach_sector(near, sector_data, nifty_ch, is_pick=False)
+    return (client, profile, nifty, results, len(ok), near, ok,
+            nifty_cache, sector_data)
 
 
 # ---- fast trigger mode: cached shortlist state -------------------------
@@ -939,7 +1140,7 @@ def decide_mode(now_ist, state, force_full=False, force_fast=False):
     return "fast"
 
 
-def build_state(now_ist, near, picks, ok, nifty_cache):
+def build_state(now_ist, near, picks, ok, nifty_cache, sector_data=None):
     """Cache universe = picks first, then near-PDH/PDL names by volume
     pace, capped. ok: {sym: (info, daily, intra)} from the full scan."""
     near_by = {r["symbol"]: r for r in near}
@@ -967,7 +1168,15 @@ def build_state(now_ist, near, picks, ok, nifty_cache):
     return {"schema_version": 1, "date": str(now_ist.date()),
             "last_full_at_ist": now_ist.isoformat(),
             "updated_at_ist": now_ist.isoformat(), "mode": "full",
-            "nifty": nifty_cache, "symbols": symbols}
+            "nifty": nifty_cache,
+            "sectors": {sec: {"info": d.get("info"),
+                              "prev_close": d.get("prev_close"),
+                              "day_ch_pct": d.get("day_ch_pct"),
+                              "breadth_up_pct": d.get("breadth_up_pct"),
+                              "source": d.get("source"),
+                              "index": d.get("index")}
+                        for sec, d in (sector_data or {}).items()},
+            "symbols": symbols}
 
 
 def enrich_shortlist(client, near_sorted):
@@ -1081,6 +1290,13 @@ def fast_scan(now_ist, observe, state):
             mapping.setdefault(info["segment"],
                                []).append(info["security_id"])
             id2sym[(info["segment"], info["security_id"])] = sym
+        for sec, cached in (state.get("sectors") or {}).items():
+            info = cached.get("info")
+            if info:
+                mapping.setdefault(info["segment"], []).append(
+                    info["security_id"])
+                id2sym[(info["segment"], info["security_id"])] = \
+                    "__sector__" + sec
         out = client.quote_batch(mapping)
         for seg, rows in (out.get("data") or {}).items():
             for sid, q in rows.items():
@@ -1105,7 +1321,24 @@ def fast_scan(now_ist, observe, state):
             results.append(pick)
     if observe:
         results = near
-    return client, profile, nifty, results, len(ok), near, ok, entries
+    # Sector refresh: cached index prev_close + fresh quote ltp; sectors
+    # without an index keep the full-scan constituent median (labelled,
+    # refreshed next full scan). Old state without sectors -> n/a fields.
+    sector_data = {}
+    for sec, cached in (state.get("sectors") or {}).items():
+        entry = dict(cached)
+        q = quotes.get("__sector__" + sec) or {}
+        if cached.get("prev_close") and q.get("last_price"):
+            entry["day_ch_pct"] = round(
+                (float(q["last_price"]) - cached["prev_close"])
+                / cached["prev_close"] * 100, 2)
+            entry["source"] = f"Dhan index {cached.get('index')}"
+        sector_data[sec] = entry
+    attach_sector(results, sector_data, nifty_ch, is_pick=not observe)
+    if not observe:
+        attach_sector(near, sector_data, nifty_ch, is_pick=False)
+    return (client, profile, nifty, results, len(ok), near, ok, entries,
+            sector_data)
 
 
 def refresh_state(now_ist, state, near, picks):
@@ -1182,17 +1415,21 @@ def main(argv=None):
     try:
         if mode == "fast":
             (client, profile, nifty, results, ok_count, near, ok,
-             entries) = fast_scan(now_ist, observe, state)
+             entries, sector_data) = fast_scan(now_ist, observe, state)
             expiry_by = {s: e.get("expiry") for s, e in entries.items()}
             fund_by = {s: e.get("fundamentals")
                        for s, e in entries.items()}
             info_by = {s: e.get("info") for s, e in entries.items()}
         else:
             (client, profile, nifty, results, ok_count, near, ok,
-             nifty_cache) = scan(now_ist, observe)
+             nifty_cache, sector_data) = scan(now_ist, observe)
             expiry_by = fund_by = info_by = None
         result.update({"session_ok": True, "profile": profile,
-                       "nifty": nifty, "symbols_scanned": ok_count,
+                       "nifty": nifty,
+                       "sectors": sector_summary(
+                           sector_data,
+                           (nifty or {}).get("day_ch_pct") or 0.0),
+                       "symbols_scanned": ok_count,
                        "symbols_total": len(FO_LIST)})
         near_sorted = sorted(near, key=lambda r: -r["vol_ratio"])
         if observe:
@@ -1215,7 +1452,8 @@ def main(argv=None):
             print(f"{mode} scanned {ok_count}, picks {len(picks)}, "
                   f"status {result['status']}")
         if mode == "full":
-            new_state = build_state(now_ist, near, picks, ok, nifty_cache)
+            new_state = build_state(now_ist, near, picks, ok, nifty_cache,
+                                sector_data)
             write_state(new_state)
             result["symbols_cached"] = len(new_state["symbols"])
         else:
@@ -1251,7 +1489,11 @@ def maybe_telegram(best, now_ist):
            f"{opt.get('expiry')} lot {opt.get('lot')} premium entry "
            f"{opt.get('premium_entry')} SL~{opt.get('premium_sl_est')} "
            f"TP1~{opt.get('premium_tp1_est')} risk~Rs"
-           f"{opt.get('risk_inr_est')}\nVol {best['vol_ratio']}x | "
+           f"{opt.get('risk_inr_est')}\nSector {best.get('sector')} "
+           f"{best.get('sector_day_ch_pct')}% vs Nifty "
+           f"{best.get('sector_vs_nifty_pct')}% "
+           f"({best.get('sector_shadow')}, shadow)\n"
+           f"Vol {best['vol_ratio']}x | "
            f"{best['pressure']} | news NOT checked, Kai check before order")
     sent = send_telegram(msg)
     if sent:
@@ -1371,9 +1613,23 @@ def self_test():
                        0.4, now)
     assert pick_rt and pick_rt["direction"] == "BUY CE", pick_rt
     assert pick_rt["sl"] == pick["sl"] and pick_rt["score"] == pick["score"]
+    # Sector map covers the whole F&O universe; confluence CE/PE mirror
+    assert len(SECTOR_MAP) == len(FO_LIST)
+    assert all(s in SECTOR_MAP for s in FO_LIST)
+    ctx = sector_context("HDFCBANK", "CE", 0.8, 0.3, "index", 70)
+    assert ctx["sector_shadow"] == "SECTOR-ALIGNED" and ctx["sector_score"] == 5
+    ctx_pe = sector_context("HDFCBANK", "PE", 0.8, 0.3, "index", 70)
+    assert ctx_pe["sector_shadow"] == "SECTOR-AGAINST"
+    assert sector_context("ALKEM", "CE", None, 0.3)["sector_shadow"] == "SECTOR-N/A"
+    assert _median([1.0, 3.0, 2.0]) == 2.0 and _median([]) is None
+    fake = [{"symbol": "ALKEM", "direction": "BUY CE", "checks": {}}]
+    attach_sector(fake, {"PHARMA": {"day_ch_pct": 0.9, "source": "idx",
+                                    "breadth_up_pct": 75}}, 0.2)
+    assert fake[0]["sector_shadow"] == "SECTOR-ALIGNED"
+    assert fake[0]["checks"]["sector_aligned"] is True
     print("self-test PASS: TOTP vector, sanitize, CE/PE retest, "
           "regime block, volume gate, observe, result shape, "
-          "full/fast mode decision, state round-trip; "
+          "full/fast mode decision, state round-trip, sector map/context; "
           f"universe {len(FO_LIST)}")
     return 0
 
