@@ -32,6 +32,8 @@ import hashlib
 import hmac
 import json
 import os
+import socket
+import ssl
 import struct
 import sys
 import threading
@@ -216,6 +218,206 @@ class DhanClient:
                           "UnderlyingSeg": info["segment"], "Expiry": expiry},
                          client_id=True, bucket="optionchain", interval=3.05)
         return out.get("data") or {}
+
+    def company_info(self, info):
+        """Fundamentals snapshot (CO/RATIOS/SHP) for one equity."""
+        out = self._call("/data/companyinfo", "POST",
+                         {"securityId": str(info["security_id"]),
+                          "exchangeSegment": info["segment"],
+                          "instrument": "EQUITY",
+                          "metrics": ["CO", "RATIOS", "SHP"]})
+        data = out.get("data") or {}
+        co, ra, shp = (data.get("CO") or {}, data.get("RATIOS") or {},
+                       data.get("SHP") or {})
+        return {"pe": ra.get("PE_RATIO"), "roe": ra.get("ROE"),
+                "roce": ra.get("ROCE"),
+                "debt_to_equity": ra.get("DEBT_TO_EQUITY"),
+                "eps": co.get("EPS"), "sector": co.get("SECTOR"),
+                "promoter_pct": shp.get("PROMOTER_HOLDING"),
+                "fii_pct": shp.get("FII_HOLDING"),
+                "dii_pct": shp.get("DII_HOLDING"),
+                "source": "Dhan companyinfo"}
+
+    def depth20_snapshot(self, infos, timeout=8):
+        """Live 20-level depth snapshot via WebSocket (stdlib only).
+
+        infos: {symbol: info} max 50, NSE_EQ only here. Connects, subscribes
+        RequestCode 23, collects bid(41)/ask(51) binary messages until both
+        sides seen per symbol or timeout, disconnects. Fail-soft: returns
+        {} on any error so the scan never breaks. Token travels in the WS
+        URL query per Dhan docs and is never logged.
+        Returns {symbol: imbalance dict} (pending orders, not trades)."""
+        wanted = {int(i["security_id"]): s for s, i in infos.items()
+                  if i.get("segment") == "NSE_EQ"}
+        if not wanted:
+            return {}
+        try:
+            return _depth20_ws(self._token, self.client_id, wanted, timeout)
+        except Exception:
+            return {}
+
+
+def _parse_depth20(data):
+    if len(data) < 12:
+        return None
+    msg_len, code, _seg, sec_id, _rows = struct.unpack("<hBBiI", data[:12])
+    if code not in (41, 51) or msg_len <= 12 or msg_len > len(data):
+        return None
+    levels = []
+    body = data[12:msg_len]
+    for i in range(20):
+        chunk = body[i * 16:(i + 1) * 16]
+        if len(chunk) < 16:
+            break
+        price, qty, orders = struct.unpack("<dII", chunk)
+        if price > 0 and qty > 0:
+            levels.append({"price": price, "quantity": qty,
+                           "orders": orders})
+    return {"side": "bid" if code == 41 else "ask", "security_id": sec_id,
+            "levels": levels, "consumed": msg_len}
+
+
+def _imbalance(bid_levels, ask_levels):
+    def agg(rows):
+        qty = sum(float(r["quantity"]) for r in rows)
+        wall = max(rows, key=lambda r: float(r["quantity"]), default=None)
+        return qty, wall
+    bid_qty, bid_wall = agg(bid_levels)
+    ask_qty, ask_wall = agg(ask_levels)
+    total = bid_qty + ask_qty
+    best_bid = bid_levels[0]["price"] if bid_levels else None
+    best_ask = ask_levels[0]["price"] if ask_levels else None
+    return {"levels_bid": len(bid_levels), "levels_ask": len(ask_levels),
+            "bid_qty": bid_qty, "ask_qty": ask_qty,
+            "imbalance": round((bid_qty - ask_qty) / total, 3)
+            if total else None,
+            "bid_share": round(bid_qty / total, 3) if total else None,
+            "best_bid": best_bid, "best_ask": best_ask,
+            "spread": round(best_ask - best_bid, 4)
+            if best_bid and best_ask else None,
+            "bid_wall": bid_wall, "ask_wall": ask_wall,
+            "source": "Dhan 20-level depth WebSocket snapshot",
+            "note": "pending order-book quantity, not traded buy/sell"}
+
+
+def _ws_send(sock, opcode, payload):
+    mask = os.urandom(4)
+    header = bytearray([0x80 | opcode])
+    n = len(payload)
+    if n < 126:
+        header.append(0x80 | n)
+    elif n < 65536:
+        header.append(0x80 | 126)
+        header += struct.pack(">H", n)
+    else:
+        header.append(0x80 | 127)
+        header += struct.pack(">Q", n)
+    header += mask
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    sock.sendall(bytes(header) + masked)
+
+
+def _depth20_ws(token, client_id, wanted, timeout):
+    host = "depth-api-feed.dhan.co"
+    path = ("/twentydepth?token=" + urllib.parse.quote(token, safe="")
+            + "&clientId=" + urllib.parse.quote(str(client_id), safe="")
+            + "&authType=2")
+    raw = socket.create_connection((host, 443), timeout=timeout)
+    sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+    sock.settimeout(timeout)
+    try:
+        key = base64.b64encode(os.urandom(16)).decode()
+        sock.sendall((
+            f"GET {path} HTTP/1.1\r\nHost: {host}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+            "\r\n").encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise DhanError("depth ws closed in handshake")
+            buf += chunk
+        head, buf = buf.split(b"\r\n\r\n", 1)
+        if b" 101" not in head.split(b"\r\n")[0]:
+            raise DhanError("depth ws handshake refused")
+        sub = {"RequestCode": 23, "InstrumentCount": len(wanted),
+               "InstrumentList": [{"ExchangeSegment": "NSE_EQ",
+                                   "SecurityId": sid} for sid in wanted]}
+        _ws_send(sock, 0x1, json.dumps(sub).encode())
+        sides = {}
+        deadline = time.monotonic() + timeout
+        frag = b""
+        while time.monotonic() < deadline:
+            if all(s in sides and "bid" in sides[s] and "ask" in sides[s]
+                   for s in wanted.values()):
+                break
+            try:
+                chunk = sock.recv(65536)
+            except (socket.timeout, TimeoutError):
+                break
+            if not chunk:
+                break
+            buf += chunk
+            while len(buf) >= 2:
+                fin, opcode = buf[0] & 0x80, buf[0] & 0x0F
+                masked, ln = buf[1] & 0x80, buf[1] & 0x7F
+                off = 2
+                if ln == 126:
+                    if len(buf) < off + 2:
+                        break
+                    ln = struct.unpack(">H", buf[off:off + 2])[0]
+                    off += 2
+                elif ln == 127:
+                    if len(buf) < off + 8:
+                        break
+                    ln = struct.unpack(">Q", buf[off:off + 8])[0]
+                    off += 8
+                mask = b""
+                if masked:
+                    if len(buf) < off + 4:
+                        break
+                    mask = buf[off:off + 4]
+                    off += 4
+                if len(buf) < off + ln:
+                    break
+                payload = buf[off:off + ln]
+                buf = buf[off + ln:]
+                if mask:
+                    payload = bytes(b ^ mask[i % 4]
+                                    for i, b in enumerate(payload))
+                if opcode == 0x9:      # ping -> pong
+                    _ws_send(sock, 0xA, payload)
+                    continue
+                if opcode == 0x8:      # close
+                    buf = b""
+                    break
+                if opcode in (0x0, 0x2):
+                    frag += payload
+                    if not fin:
+                        continue
+                    data, frag = frag, b""
+                    while data:
+                        msg = _parse_depth20(data)
+                        if not msg:
+                            break
+                        sym = wanted.get(msg["security_id"])
+                        if sym:
+                            sides.setdefault(sym, {})[msg["side"]] = \
+                                msg["levels"]
+                        data = data[msg["consumed"]:]
+        try:
+            _ws_send(sock, 0x1, json.dumps({"RequestCode": 12}).encode())
+            _ws_send(sock, 0x8, b"")
+        except Exception:
+            pass
+        return {sym: _imbalance(v.get("bid") or [], v.get("ask") or [])
+                for sym, v in sides.items()}
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
 
 
 def instrument_map():
@@ -652,17 +854,32 @@ def main(argv=None):
                        "symbols_total": len(FO_LIST)})
         if observe:
             results.sort(key=lambda r: -r["vol_ratio"])
+            top = results[:10]
+            depth = client.depth20_snapshot(
+                {r["symbol"]: r["_info"] for r in top if r.get("_info")})
+            for r in top:
+                if r["symbol"] in depth:
+                    r["depth20"] = depth[r["symbol"]]
             result["shortlist"] = [{k: v for k, v in r.items()
-                                    if not k.startswith("_")}
-                                   for r in results[:10]]
+                                    if not k.startswith("_")} for r in top]
             print(f"observe shortlist {len(result['shortlist'])} "
                   f"of {ok_count} scanned")
         else:
             results.sort(key=lambda p: (p["variant"] != "RETEST",
                                         -p["score"], -p["vol_ratio"]))
             picks = []
-            for pick in results[:5]:
+            top = results[:5]
+            depth = client.depth20_snapshot(
+                {p["symbol"]: p["_info"] for p in top if p.get("_info")})
+            for pick in top:
                 info = pick.pop("_info")
+                if pick["symbol"] in depth:
+                    pick["depth20"] = depth[pick["symbol"]]
+                    imb = depth[pick["symbol"]].get("imbalance")
+                    if imb is not None:
+                        pick["checks"]["depth20_aligned"] = bool(
+                            imb > 0.15 if pick["direction"].endswith("CE")
+                            else imb < -0.15)
                 try:
                     pick["option"] = option_plan(client, info, pick)
                 except Exception as exc:
@@ -673,6 +890,13 @@ def main(argv=None):
             best = next((p for p in picks
                          if (p.get("option") or {}).get("within_caps")), None)
             if best:
+                try:
+                    best_info = instrument_map().get(
+                        ALIASES.get(best["symbol"], best["symbol"]))
+                    if best_info and best_info["segment"] == "NSE_EQ":
+                        best["fundamentals"] = client.company_info(best_info)
+                except Exception:
+                    pass  # fundamentals are context, never block the alert
                 result["status"] = "setup"
                 result["best_setup"] = best
                 result["alert_key"] = (
@@ -768,6 +992,17 @@ def self_test():
     # Observe shortlist
     obs = evaluate("TEST", daily, intra, None, 0.4, now, observe=True)
     assert obs and "CE near/above PDH" in obs["watch"], obs
+    # 20-depth binary parser + imbalance (synthetic packets)
+    def depth_msg(code, levels):
+        body = b"".join(struct.pack("<dII", p, q, o) for p, q, o in levels)
+        body += b"\x00" * (20 * 16 - len(body))
+        return struct.pack("<hBBiI", 12 + len(body), code, 1, 2885, 20) + body
+    bid = _parse_depth20(depth_msg(41, [(100.0, 500, 3), (99.9, 300, 2)]))
+    ask = _parse_depth20(depth_msg(51, [(100.1, 200, 1), (100.2, 100, 1)]))
+    assert bid["side"] == "bid" and len(bid["levels"]) == 2, bid
+    imb = _imbalance(bid["levels"], ask["levels"])
+    assert imb["imbalance"] > 0.4 and imb["spread"] == 0.1, imb
+    assert _parse_depth20(b"\x00" * 5) is None
     # Result JSON sanitized shape
     r = base_result(now, "no_setup")
     blob = json.dumps(r)
