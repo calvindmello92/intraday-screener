@@ -1,0 +1,75 @@
+# Dhan Indian F&O scan — copy this file to .github/workflows/dhan-indian.yml
+# in calvindmello92/intraday-screener, and dhan_github_scan.py to repo root.
+# Secrets stay in GitHub Secrets; nothing secret is in this file.
+#
+# Auto-token: script generates a fresh Dhan token each scan from
+# DHAN_CLIENT_ID + DHAN_PIN + DHAN_TOTP_SECRET. WARNING: that invalidates
+# the token connected inside Muse — this feed becomes primary, Kai reads
+# it in chat from:
+# https://raw.githubusercontent.com/calvindmello92/intraday-screener/dhan-results/dhan_scan_result.json
+# Result JSON is sanitized (no secrets/account/token) but repo is public,
+# so picks/prices in it are public too.
+name: Dhan Indian Scan
+
+on:
+  schedule:
+    # IST = UTC+5:30. Observe 09:15, entry scans 09:30-11:30 IST Mon-Fri.
+    # Script itself guards windows/holidays and generates NO token outside
+    # scan windows, so a lagged/extra run cannot invalidate anything.
+    - cron: "45 3 * * 1-5"        # 09:15 IST observe shortlist
+    - cron: "0,15,30,45 4-5 * * 1-5"  # 09:30-11:15 IST
+    - cron: "0 6 * * 1-5"         # 11:30 IST last entry scan
+  workflow_dispatch: {}   # manual test — WARNING: generates token,
+                          # invalidates Muse Dhan token
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dhan-indian-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Scrip master (38MB public file) + dedupe state between runs.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            dhan_scrip_master_detailed.csv
+            dhan_alerted.json
+          key: dhan-scan-${{ github.run_id }}
+          restore-keys: |
+            dhan-scan-
+
+      - name: Run Dhan Indian F&O scan (read-only, auto-token)
+        env:
+          DHAN_CLIENT_ID: ${{ secrets.DHAN_CLIENT_ID }}
+          DHAN_PIN: ${{ secrets.DHAN_PIN }}
+          DHAN_TOTP_SECRET: ${{ secrets.DHAN_TOTP_SECRET }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RESULT_FILE: dhan_scan_result.json
+        run: python dhan_github_scan.py
+
+      - name: Publish result to dhan-results branch
+        if: always() && hashFiles('dhan_scan_result.json') != ''
+        run: |
+          set -euo pipefail
+          cp dhan_scan_result.json /tmp/dhan_scan_result.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --orphan dhan-results-publish
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          cp /tmp/dhan_scan_result.json dhan_scan_result.json
+          git add dhan_scan_result.json
+          git commit -m "Dhan scan result [skip ci]"
+          git push origin HEAD:dhan-results --force
