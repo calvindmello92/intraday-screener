@@ -1,0 +1,48 @@
+# Capital.com forex scan — copy this file to .github/workflows/capital-forex.yml
+# in calvindmello92/intraday-screener, and capital_forex_scan.py to repo root.
+# Secrets stay in GitHub Secrets; nothing secret is in this file.
+name: Capital Forex Scan
+
+on:
+  schedule:
+    # Every 15 minutes, Mon-Fri (UTC). Script also exits silently Sat/Sun.
+    - cron: "*/15 * * * 1-5"
+  workflow_dispatch: {}   # manual "Run workflow" test button
+
+permissions:
+  contents: read
+
+concurrency:
+  group: capital-forex-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Dedupe state between runs (alerted setups), no secrets inside.
+      - uses: actions/cache@v4
+        with:
+          path: capital_alerted.json
+          key: capital-alerted-${{ github.run_id }}
+          restore-keys: |
+            capital-alerted-
+
+      - name: Run Capital.com forex scan (read-only)
+        env:
+          CAPITAL_API_KEY: ${{ secrets.CAPITAL_API_KEY }}
+          CAPITAL_IDENTIFIER: ${{ secrets.CAPITAL_IDENTIFIER }}
+          CAPITAL_KEY_PASSWORD: ${{ secrets.CAPITAL_KEY_PASSWORD }}
+          # Calvin's account is live; data only, orders stay manual.
+          # Change to "demo" if the API key was made on a demo account.
+          CAPITAL_ENV: live
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python capital_forex_scan.py
