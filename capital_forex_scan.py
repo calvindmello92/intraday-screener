@@ -21,6 +21,10 @@ Env:
   TELEGRAM_TOKEN     optional, for alerts
   TELEGRAM_CHAT_ID   optional, for alerts
   DEDUPE_FILE        optional path (default: capital_alerted.json)
+  RESULT_FILE        optional path (default: capital_scan_result.json)
+                     Sanitized JSON feed for Kai in Muse chat: timestamps,
+                     per-pair bid/ask/spread/RSI/verdict, best setup.
+                     Never contains secrets, account, or session tokens.
 
 Usage:
   python capital_forex_scan.py            # one scan
@@ -231,6 +235,12 @@ def evaluate(epic, daily, h4, h1, bid, ask, now_utc=None):
             "tp2": entry + sign * 2.5 * risk,
             "level": level, "shelf": shelf, "room_r": room_r,
             "rsi": rsi4, "note": note,
+            "checks": {
+                "rsi_band": True, "momentum_1h_agrees": True,
+                "not_stretched": True, "room_r": round(room_r, 2),
+                "spread_gate": True, "news_checked": False,
+                "forex_volume": "n/a",
+            },
             "score": 80 + min(room_r, 3) * 5,
         })
 
@@ -308,6 +318,63 @@ def evaluate(epic, daily, h4, h1, bid, ask, now_utc=None):
     return max(bos or candidates, key=lambda c: c["score"])
 
 
+# ---------- Sanitized result feed (for Kai in Muse chat) ----------
+def _sanitize(msg):
+    """Strip any secret values and cap length; safe for public repo."""
+    text = str(msg)
+    for var in ("CAPITAL_API_KEY", "CAPITAL_IDENTIFIER",
+                "CAPITAL_KEY_PASSWORD", "TELEGRAM_TOKEN",
+                "TELEGRAM_CHAT_ID"):
+        val = os.environ.get(var, "")
+        if val:
+            text = text.replace(val, "[redacted]")
+    return text[:300]
+
+
+def write_result(path, status, pairs, best, now, env,
+                 session_ok=False, error=None, alert_key=None,
+                 telegram_sent=False):
+    dubai = now.astimezone(timezone(timedelta(hours=4)))
+    payload = {
+        "schema_version": 1,
+        "source": "capital.com",
+        "env": env,
+        "status": status,  # setup | no_setup | error
+        "session_ok": bool(session_ok),
+        "generated_at_utc": now.astimezone(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"),
+        "generated_at_dubai": dubai.strftime("%Y-%m-%dT%H:%M:%S+04:00"),
+        "pairs": pairs,
+        "best_setup": best,
+        "alert_key": alert_key,
+        "telegram_sent": bool(telegram_sent),
+        "error": _sanitize(error) if error else None,
+        "news_checked": False,
+        "forex_volume": "n/a",
+    }
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(payload, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+    return payload
+
+
+def pair_row(epic, bid=None, ask=None, h4=None, verdict="no_setup",
+             error=None):
+    row = {
+        "epic": epic,
+        "name": NAMES.get(epic, epic[:3] + "/" + epic[3:]),
+        "bid": bid, "ask": ask,
+        "spread": (ask - bid) if bid is not None and ask is not None else None,
+        "rsi_4h": round(rsi([c["c"] for c in h4]), 1) if h4 else None,
+        "verdict": verdict,
+    }
+    if error:
+        row["error"] = _sanitize(error)
+    return row
+
+
 def fmt(x):
     return f"{x:.5g}"
 
@@ -349,17 +416,27 @@ def main():
     ap.add_argument("--self-test", action="store_true",
                     help="offline synthetic checks and exit")
     ap.add_argument("--epics", default=",".join(EPICS))
+    ap.add_argument("--result-file",
+                    default=os.environ.get("RESULT_FILE",
+                                           "capital_scan_result.json"))
     args = ap.parse_args()
     if args.self_test:
         return self_test()
 
     now = datetime.now(timezone.utc)
+    env = os.environ.get("CAPITAL_ENV", "demo").lower()
     if now.weekday() >= 5:
         print("Weekend — forex closed, silent exit.")
+        write_result(args.result_file, "no_setup", [], None, now, env,
+                     session_ok=False, error="weekend_closed")
         return
-    env = os.environ.get("CAPITAL_ENV", "demo").lower()
-    cap = Capital(env)
-    cap.login()
+    try:
+        cap = Capital(env)
+        cap.login()
+    except SystemExit as e:
+        write_result(args.result_file, "error", [], None, now, env,
+                     session_ok=False, error=str(e))
+        raise
     print(f"Capital.com session OK ({env}, read-only). "
           f"Scanning majors+gold {now:%Y-%m-%d %H:%M} UTC")
 
@@ -369,7 +446,7 @@ def main():
     except Exception:
         seen = set()
 
-    setups = []
+    setups, pairs = [], []
     for epic in [e.strip().upper() for e in args.epics.split(",") if e.strip()]:
         try:
             daily = cap.candles(epic, "DAY")
@@ -377,33 +454,44 @@ def main():
             h1 = cap.candles(epic, "HOUR")
             q = cap.quote(epic)
         except SystemExit as e:
-            print(f"{epic}: data error, skipped ({e})")
+            print(f"{epic}: data error, skipped ({_sanitize(e)})")
+            pairs.append(pair_row(epic, verdict="error", error=str(e)))
             continue
         if not q:
             print(f"{epic}: no quote, skipped")
+            pairs.append(pair_row(epic, h4=h4, verdict="no_quote"))
             continue
         s = evaluate(epic, daily, h4, h1, q[0], q[1], now)
         print(f"{epic}: {'QUALIFIES ' + s['direction'] + ' ' + s['kind'] if s else 'no qualifying setup'}")
+        pairs.append(pair_row(epic, q[0], q[1], h4,
+                              "setup" if s else "no_setup"))
         if s:
             setups.append(s)
 
     if not setups:
+        write_result(args.result_file, "no_setup", pairs, None, now, env,
+                     session_ok=True)
         print("No qualifying setup — silent, no alert.")
         return
     # One currency theme / single best: highest score only.
     best = max(setups, key=lambda s: s["score"])
     key = (f"{now:%Y-%m-%d}|{best['epic']}|{best['direction']}|"
            f"{best['kind']}|{best['entry']:.4g}")
+    telegram_sent = False
     if key in seen:
         print("Duplicate setup already alerted — silent.")
-        return
-    msg = alert_text(best, env)
-    if args.dry_run:
-        print(msg)
     else:
-        send_telegram(msg)
-    seen.add(key)
-    json.dump(sorted(seen)[-200:], open(dedupe_path, "w"))
+        msg = alert_text(best, env)
+        if args.dry_run:
+            print(msg)
+        else:
+            send_telegram(msg)
+            telegram_sent = True
+        seen.add(key)
+        json.dump(sorted(seen)[-200:], open(dedupe_path, "w"))
+    write_result(args.result_file, "setup", pairs, best, now, env,
+                 session_ok=True, alert_key=key,
+                 telegram_sent=telegram_sent)
 
 
 # ---------- Offline self-test ----------
@@ -454,6 +542,23 @@ def self_test():
     flat = [_c(1.1, 1.101, 1.099, 1.1) for _ in range(80)]
     assert evaluate("EURUSD", flat, flat, flat, 1.0999, 1.1001, noon) is None
     print("self-test flat no-setup ok")
+    # Result-feed simulation: sanitized JSON, no secret values.
+    fake = "TEST" + "SECRET123"
+    os.environ["CAPITAL_API_KEY"] = fake
+    payload = write_result(
+        "/tmp/capital_scan_result_selftest.json", "setup",
+        [pair_row("EURUSD", 1.1014, 1.1018, h4, "setup")], s,
+        datetime(2026, 12, 21, 8, 0, tzinfo=timezone.utc), "live",
+        session_ok=True, alert_key="test-key",
+        error=f"leak {fake} check")
+    blob = json.dumps(payload)
+    assert fake not in blob and "[redacted]" in blob
+    assert payload["status"] == "setup" and payload["session_ok"]
+    assert payload["generated_at_dubai"].endswith("+04:00")
+    assert payload["pairs"][0]["rsi_4h"] is not None
+    assert payload["best_setup"]["checks"]["news_checked"] is False
+    print("self-test result JSON ok:", payload["generated_at_utc"],
+          payload["generated_at_dubai"])
     print("self-test OK")
 
 
