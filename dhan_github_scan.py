@@ -170,11 +170,29 @@ def sanitize(text):
     return out[:300]
 
 
+def _clean_totp_secret(secret):
+    """Accept base32 key, whitespace, or a full otpauth:// URL."""
+    s = (secret or "").strip()
+    if "secret=" in s:  # otpauth://totp/...?secret=XXXX&issuer=Dhan
+        s = urllib.parse.parse_qs(
+            urllib.parse.urlparse(s).query).get("secret", [""])[0]
+    return "".join(s.split()).replace("-", "").upper().rstrip("=")
+
+
 def totp_code(secret_b32, at=None, digits=6, period=30):
     """RFC 6238 TOTP from a base32 secret (spaces/dashes tolerated)."""
-    key = base64.b32decode(
-        secret_b32.replace(" ", "").replace("-", "").upper()
-        + "=" * (-len(secret_b32.replace(" ", "").replace("-", "")) % 8))
+    cleaned = _clean_totp_secret(secret_b32)
+    if cleaned.isdigit() and len(cleaned) <= 8:
+        raise DhanError(
+            "DHAN_TOTP_SECRET looks like a 6-digit code, not the base32 "
+            "secret key from TOTP setup - replace the GitHub secret with "
+            "the long text key shown under the QR code")
+    try:
+        key = base64.b32decode(cleaned + "=" * (-len(cleaned) % 8))
+    except Exception:
+        raise DhanError(
+            "DHAN_TOTP_SECRET is not valid base32 - replace the GitHub "
+            "secret with the long text key from Dhan TOTP setup")
     counter = int((at if at is not None else time.time()) // period)
     digest = hmac.new(key, struct.pack(">Q", counter),
                       hashlib.sha1).digest()
@@ -218,15 +236,24 @@ class DhanClient:
         secret = os.environ.get("DHAN_TOTP_SECRET", "")
         if not (self.client_id and pin and secret):
             raise DhanError("missing DHAN_CLIENT_ID/DHAN_PIN/DHAN_TOTP_SECRET")
-        qs = urllib.parse.urlencode({
-            "dhanClientId": self.client_id, "pin": pin,
-            "totp": totp_code(secret)})
-        status, out = _http("POST", f"{AUTH_URL}?{qs}")
-        token = out.get("accessToken") or out.get("access_token")
+        status, out, token = 0, {}, ""
+        for offset in (0, -30, 30):
+            qs = urllib.parse.urlencode({
+                "dhanClientId": self.client_id, "pin": pin,
+                "totp": totp_code(secret, at=time.time() + offset)})
+            status, out = _http("POST", f"{AUTH_URL}?{qs}")
+            token = out.get("accessToken") or out.get("access_token")
+            if status == 200 and token:
+                break
+            msg = str(out.get("errorMessage") or out.get("message") or "")
+            if "totp" not in msg.lower():
+                break
         if status != 200 or not token:
             raise DhanError(sanitize(
                 f"token generation failed HTTP {status} "
-                f"{out.get('errorMessage') or out.get('message') or ''}"))
+                f"{out.get('errorMessage') or out.get('message') or ''} "
+                "- check DHAN_TOTP_SECRET is the current base32 key from "
+                "Dhan TOTP setup (re-setup TOTP if unsure) and DHAN_PIN"))
         self._token = token
         self._last = {"data": 0.0, "quote": 0.0, "optionchain": 0.0}
         self._lock = threading.RLock()
