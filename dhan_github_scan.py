@@ -15,7 +15,11 @@ Scan (simplified core of Calvin's screener.py, stdlib only):
 CE = PDH breakout + retest above VWAP, buyers in control;
 PE = PDL breakdown + retest below VWAP, sellers in control.
 Volume pace above last-1-week average, Nifty regime block, gap rules,
-extension cap, ATR stop check, score >= 65. Observe shortlist
+extension cap, ATR stop check, candidate score >= 65. Telegram/best_setup
+only for A+ paper gate: backtest-shadow tagged (BT-SHADOW-MOM first, then
+BT-SHADOW-A) + volume >=1.5x + risk >=0.5% + beyond 5-day chain + exact
+live Dhan premium bid/ask (spread <=10%) within caps. Untagged candidates
+stay silent in the feed picks list, never Telegram. Observe shortlist
 09:15-09:45 IST (no entry), entry window 09:45-11:30 IST.
 Sector strength confluence (shadow tag/score, no hard block): sector
 index day change vs Nifty, constituent-median fallback, breadth.
@@ -1228,10 +1232,33 @@ def enrich_shortlist(client, near_sorted):
             for r in top]
 
 
+def a_plus_qualifies(pick):
+    """A+ paper gate for best_setup + Telegram (silent otherwise).
+    GitHub simplified score max ~75, so A+ is the agreed shadow criteria,
+    not the local 88/105: tagged MOM/A, vol>=1.5x, risk>=0.5%, 5-day
+    chain, derivative verified, exact live premium bid/ask spread<=10%,
+    delta/lot/SL/TP premiums present, within premium/risk caps."""
+    opt = pick.get("option") or {}
+    bid, ask = opt.get("premium_bid"), opt.get("premium_ask")
+    return bool(
+        pick.get("backtest_shadow") in ("BT-SHADOW-MOM", "BT-SHADOW-A")
+        and (pick.get("vol_ratio") or 0) >= 1.5
+        and (pick.get("risk_pct") or 0) >= 0.5
+        and pick.get("chain5")
+        and (pick.get("checks") or {}).get("derivative_verified")
+        and opt.get("within_caps") and opt.get("premium_entry")
+        and bid and ask and ask >= bid
+        and (ask - bid) <= 0.10 * ask
+        and opt.get("delta") and opt.get("lot")
+        and opt.get("premium_sl_est") and opt.get("premium_tp1_est")
+        and opt.get("premium_tp2_est")
+        and opt.get("strike") and opt.get("expiry"))
+
+
 def enrich_picks(client, results_sorted, expiry_by=None):
-    """Top-5 picks + depth20 + fresh option chain (exact premium)."""
+    """Top-10 picks + depth20 + fresh option chain (exact premium)."""
     picks = []
-    top = results_sorted[:5]
+    top = results_sorted[:10]
     depth = client.depth20_snapshot(
         {p["symbol"]: p["_info"] for p in top if p.get("_info")})
     for pick in top:
@@ -1266,8 +1293,12 @@ def finalize_best(client, result, picks, now_ist, fund_by=None,
     they do not change intraday) + stable alert_key + deduped Telegram.
     alert_key drops the entry price so 5-min refreshes of the same setup
     do not re-alert; entry/premium still update in best_setup."""
-    best = next((p for p in picks
-                 if (p.get("option") or {}).get("within_caps")), None)
+    ranked = sorted((p for p in picks if a_plus_qualifies(p)),
+                    key=lambda p: (p.get("backtest_shadow")
+                                   != "BT-SHADOW-MOM", -p["score"]))
+    for p in picks:
+        p["a_plus"] = a_plus_qualifies(p)
+    best = ranked[0] if ranked else None
     if not best:
         return None
     cached_fund = (fund_by or {}).get(best["symbol"])
@@ -1485,8 +1516,10 @@ def main(argv=None):
             print(f"{mode} observe shortlist {len(result['shortlist'])} "
                   f"of {ok_count} scanned")
         else:
-            results.sort(key=lambda p: (p["variant"] != "RETEST",
-                                        -p["score"], -p["vol_ratio"]))
+            results.sort(key=lambda p: (
+                p.get("backtest_shadow") is None,
+                p.get("backtest_shadow") != "BT-SHADOW-MOM",
+                -p["score"], -p["vol_ratio"]))
             picks = enrich_picks(client, results, expiry_by=expiry_by)
             result["picks"] = picks
             # Near names ride along in the feed too (schema-compatible
@@ -1529,19 +1562,24 @@ def maybe_telegram(best, now_ist):
         return False
     opt = best.get("option") or {}
     msg = (f"✅ URGENT — TAKE ORDER CHECK NOW ✅\n"
+           f"A+ PAPER {best.get('backtest_shadow')} | "
            f"{best['symbol']} {best['direction']} score {best['score']} "
            f"{best['setup']}\nStock entry {best['entry']} SL {best['sl']} "
            f"TP1 {best['tp1']} TP2 {best['tp2']}\n"
            f"Option {opt.get('strike')} {opt.get('side')} exp "
            f"{opt.get('expiry')} lot {opt.get('lot')} premium entry "
-           f"{opt.get('premium_entry')} SL~{opt.get('premium_sl_est')} "
-           f"TP1~{opt.get('premium_tp1_est')} risk~Rs"
+           f"{opt.get('premium_entry')} (bid {opt.get('premium_bid')}/"
+           f"ask {opt.get('premium_ask')}) SL~{opt.get('premium_sl_est')} "
+           f"TP1~{opt.get('premium_tp1_est')} "
+           f"TP2~{opt.get('premium_tp2_est')} outlay~Rs"
+           f"{opt.get('outlay_inr')} risk~Rs"
            f"{opt.get('risk_inr_est')}\nSector {best.get('sector')} "
            f"{best.get('sector_day_ch_pct')}% vs Nifty "
            f"{best.get('sector_vs_nifty_pct')}% "
            f"({best.get('sector_shadow')}, shadow)\n"
            f"Vol {best['vol_ratio']}x | "
-           f"{best['pressure']} | news NOT checked, Kai check before order")
+           f"{best['pressure']} | Data: Dhan API | news NOT checked, "
+           f"Kai check before order")
     sent = send_telegram(msg)
     if sent:
         state["keys"].append(key)
@@ -1677,6 +1715,19 @@ def self_test():
     assert ctx_pe["sector_shadow"] == "SECTOR-AGAINST"
     assert sector_context("ALKEM", "CE", None, 0.3)["sector_shadow"] == "SECTOR-N/A"
     assert _median([1.0, 3.0, 2.0]) == 2.0 and _median([]) is None
+    aplus = {"backtest_shadow": "BT-SHADOW-MOM", "vol_ratio": 2.0,
+             "risk_pct": 0.6, "chain5": True,
+             "checks": {"derivative_verified": True},
+             "option": {"within_caps": True, "premium_entry": 50,
+                        "premium_bid": 49, "premium_ask": 50,
+                        "delta": 0.5, "lot": 100, "premium_sl_est": 40,
+                        "premium_tp1_est": 65, "premium_tp2_est": 75,
+                        "strike": 100, "expiry": "2026-12-31"}}
+    assert a_plus_qualifies(aplus)
+    assert not a_plus_qualifies(dict(aplus, backtest_shadow=None))
+    assert not a_plus_qualifies(dict(aplus, vol_ratio=1.2))
+    wide = json.loads(json.dumps(aplus)); wide["option"]["premium_bid"] = 40
+    assert not a_plus_qualifies(wide)  # spread >10% = silent
     fake = [{"symbol": "ALKEM", "direction": "BUY CE", "checks": {}}]
     attach_sector(fake, {"PHARMA": {"day_ch_pct": 0.9, "source": "idx",
                                     "breadth_up_pct": 75}}, 0.2)
