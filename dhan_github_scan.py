@@ -38,6 +38,14 @@ premium), same evaluate() rules, so a retest trigger is caught within
 that was not near PDH/PDL at the last full scan waits for the next one.
 No token is generated outside the scan windows in either mode.
 
+Option-chain accumulation early warning (OC-ACCUM-SHADOW, shadow only):
+stage-1 price/volume/location/sector prefilter over all F&O, stage-2 Dhan
+chain snapshots for top candidates (reusing pick chains; chain rate limit
+1/3s makes all-218 chains impossible in 5 min), OI/volume/premium/PCR/wall
+change vs prior snapshots stored in the Actions-cache state. First snapshot
+is baseline-only (score capped). Never best_setup/Telegram/live; promotion
+only via option_accumulation.promotion_gate on fresh paper journal.
+
 Writes sanitized dhan_scan_result.json (no secrets/account/token) for
 the workflow to publish to the dhan-results branch. Telegram urgent
 alert optional. Research tool, not advice; Calvin controls execution.
@@ -61,6 +69,8 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
+
+import option_accumulation as oa
 
 IST = ZoneInfo("Asia/Kolkata")
 DUBAI = ZoneInfo("Asia/Dubai")
@@ -853,6 +863,9 @@ def option_plan(client, info, pick, expiry=None):
     lot = info.get("lot")
     entry_prem = ask or ltp
     stock_risk = abs(pick["entry"] - pick["sl"])
+    snap = oa.chain_snapshot(data, pick["symbol"], expiry,
+                             datetime.datetime.now(IST).isoformat(),
+                             lot=info.get("lot"))
     plan = {"expiry": expiry, "strike": atm, "side": side_name.upper(),
             "lot": lot, "premium_ltp": ltp or None,
             "premium_bid": bid or None, "premium_ask": ask or None,
@@ -863,7 +876,7 @@ def option_plan(client, info, pick, expiry=None):
             "pcr": round(pcr, 2), "max_pain": min(pain, key=pain.get),
             "call_wall": max(cw, key=lambda x: x[1])[0] if cw else None,
             "put_wall": max(pw, key=lambda x: x[1])[0] if pw else None,
-            "spot": spot}
+            "spot": spot, "_chain_snapshot": snap}
     if entry_prem and delta and lot:
         prem_risk = delta * stock_risk
         plan.update({
@@ -913,6 +926,11 @@ def base_result(now_ist, status):
             "mode": None, "cache_age_sec": None, "symbols_cached": 0,
             "nifty": None, "sectors": {}, "shortlist": [], "picks": [],
             "best_setup": None, "alert_key": None,
+            "early_warning_shadow": [],
+            "early_warning_meta": {"tag": oa.SHADOW_TAG,
+                                   "status": "SHADOW_ONLY",
+                                   "alert_allowed": False,
+                                   "live_promotion": False},
             "telegram_sent": False, "error": None,
             "news_checked": False,
             "note": "simplified GitHub core scan; Kai rechecks news/"
@@ -1089,8 +1107,13 @@ def scan(now_ist, observe):
                     quotes[sym] = q
     except Exception:
         quotes = {}
-    results, near = [], []
+    results, near, early = [], [], []
     for sym, (info, daily, intra) in ok.items():
+        cand = oa.prefilter_candidate(sym, daily, intra, quotes.get(sym),
+                                      nifty_ch)
+        if cand:
+            cand["_info"] = info
+            early.append(cand)
         # Near-PDH/PDL shortlist is computed in BOTH modes: in entry mode
         # it is the fast-mode cache universe (names close to triggering
         # that are not picks yet), in observe mode it is the result.
@@ -1116,8 +1139,23 @@ def scan(now_ist, observe):
     attach_sector(results, sector_data, nifty_ch, is_pick=not observe)
     if not observe:
         attach_sector(near, sector_data, nifty_ch, is_pick=False)
+    for cand in early:  # sector confluence feeds stage-1 score (shadow)
+        sec = SECTOR_MAP.get(cand["symbol"])
+        data = (sector_data or {}).get(sec) or {}
+        ctx = sector_context(cand["symbol"], cand["direction"],
+                             data.get("day_ch_pct"), nifty_ch,
+                             source=data.get("source"),
+                             breadth_up_pct=data.get("breadth_up_pct"))
+        cand.update({k: ctx[k] for k in
+                     ("sector", "sector_day_ch_pct", "sector_vs_nifty_pct",
+                      "sector_breadth_up_pct", "sector_shadow")})
+        if ctx.get("sector_score") is not None:
+            cand["pre_score"] = round(
+                cand["pre_score"] + min(3.0, ctx["sector_score"] * 0.6), 1)
+            cand["sector_score"] = ctx["sector_score"]
+    early.sort(key=lambda r: -r["pre_score"])
     return (client, profile, nifty, results, len(ok), near, ok,
-            nifty_cache, sector_data)
+            nifty_cache, sector_data, early)
 
 
 # ---- fast trigger mode: cached shortlist state -------------------------
@@ -1182,14 +1220,18 @@ def decide_mode(now_ist, state, force_full=False, force_fast=False):
     return "fast"
 
 
-def build_state(now_ist, near, picks, ok, nifty_cache, sector_data=None):
+def build_state(now_ist, near, picks, ok, nifty_cache, sector_data=None,
+                early=None, chain_history=None):
     """Cache universe = picks first, then near-PDH/PDL names by volume
     pace, capped. ok: {sym: (info, daily, intra)} from the full scan."""
     near_by = {r["symbol"]: r for r in near}
     pick_by = {p["symbol"]: p for p in picks}
     ordered = [p["symbol"] for p in picks] + [
         r["symbol"] for r in sorted(near, key=lambda r: -r["vol_ratio"])
-        if r["symbol"] not in pick_by]
+        if r["symbol"] not in pick_by] + [
+        r["symbol"] for r in (early or [])
+        if r["symbol"] not in pick_by
+        and r["symbol"] not in near_by]
     symbols = []
     for sym in ordered[:CACHE_MAX_SYMBOLS]:
         if sym not in ok:
@@ -1205,7 +1247,9 @@ def build_state(now_ist, near, picks, ok, nifty_cache, sector_data=None):
                       ("direction", "variant", "entry", "sl", "tp1", "tp2",
                        "score", "level")} if pick else None),
             "expiry": ((pick.get("option") or {}).get("expiry")
-                       if pick else None),
+                       if pick else (next(
+                           (r.get("expiry") for r in (early or [])
+                            if r["symbol"] == sym), None))),
             "fundamentals": pick.get("fundamentals") if pick else None})
     return {"schema_version": 1, "date": str(now_ist.date()),
             "last_full_at_ist": now_ist.isoformat(),
@@ -1218,6 +1262,7 @@ def build_state(now_ist, near, picks, ok, nifty_cache, sector_data=None):
                               "source": d.get("source"),
                               "index": d.get("index")}
                         for sec, d in (sector_data or {}).items()},
+            "chain_history": chain_history or {},
             "symbols": symbols}
 
 
@@ -1281,10 +1326,59 @@ def enrich_picks(client, results_sorted, expiry_by=None):
         if not (plan.get("premium_entry") and plan.get("delta")
                 and plan.get("lot")):
             continue  # chain incomplete = no pick
+        pick["_chain_snapshot"] = plan.pop("_chain_snapshot", None)
         pick["option"] = plan
         pick["checks"]["derivative_verified"] = True
         picks.append(pick)
     return picks
+
+
+def enrich_early(client, early, picks, chain_history, expiry_by,
+                 now_ist):
+    """Stage 2: chain snapshots for top early-warning candidates.
+
+    Reuses chains already fetched for picks; fetches at most
+    oa.MAX_CHAIN_FETCHES new chains (1 req/3s pacing). Scores vs prior
+    snapshots in chain_history (mutated: today's snapshots appended).
+    SHADOW ONLY -- result rows carry alert_allowed=False and are never
+    best_setup/Telegram. Fail-soft per symbol."""
+    snap_by = {}
+    for pick in picks or []:
+        snap = pick.pop("_chain_snapshot", None)
+        if snap:
+            snap_by[pick["symbol"]] = snap
+    rows, fetched = [], 0
+    for cand in (early or [])[:12]:
+        sym = cand["symbol"]
+        snap = snap_by.get(sym)
+        if snap is None:
+            if fetched >= oa.MAX_CHAIN_FETCHES:
+                continue
+            info = cand.get("_info")
+            if not derivative_ok(info):
+                continue
+            try:
+                expiry = (expiry_by or {}).get(sym) or cand.get("expiry")
+                if not expiry or expiry < now_ist.date().isoformat():
+                    expiries = client.expirylist(info)
+                    if not expiries:
+                        continue
+                    expiry = expiries[0]
+                data = client.optionchain(info, expiry)
+                snap = oa.chain_snapshot(data, sym, expiry,
+                                         now_ist.isoformat(),
+                                         lot=info.get("lot"))
+                fetched += 1
+            except Exception:
+                continue
+            if not snap:
+                continue
+        cand["expiry"] = snap["expiry"]
+        prior = oa.append_snapshot(chain_history, snap)
+        clean = {k: v for k, v in cand.items() if not k.startswith("_")}
+        rows.append(oa.score_accumulation(clean, snap, prior))
+    rows.sort(key=lambda r: -r["accum_score"])
+    return rows
 
 
 def finalize_best(client, result, picks, now_ist, fund_by=None,
@@ -1383,8 +1477,13 @@ def fast_scan(now_ist, observe, state):
                     quotes[sym] = q
     except Exception:
         quotes = {}
-    results, near = [], []
+    results, near, early = [], [], []
     for sym, (info, daily, intra) in ok.items():
+        cand = oa.prefilter_candidate(sym, daily, intra, quotes.get(sym),
+                                      nifty_ch)
+        if cand:
+            cand["_info"] = info
+            early.append(cand)
         watch = evaluate(sym, daily, intra, quotes.get(sym),
                          nifty_ch, now_ist, observe=True)
         if watch:
@@ -1415,11 +1514,27 @@ def fast_scan(now_ist, observe, state):
     attach_sector(results, sector_data, nifty_ch, is_pick=not observe)
     if not observe:
         attach_sector(near, sector_data, nifty_ch, is_pick=False)
+    for cand in early:
+        sec = SECTOR_MAP.get(cand["symbol"])
+        data = (sector_data or {}).get(sec) or {}
+        ctx = sector_context(cand["symbol"], cand["direction"],
+                             data.get("day_ch_pct"), nifty_ch,
+                             source=data.get("source"),
+                             breadth_up_pct=data.get("breadth_up_pct"))
+        cand.update({k: ctx[k] for k in
+                     ("sector", "sector_day_ch_pct", "sector_vs_nifty_pct",
+                      "sector_breadth_up_pct", "sector_shadow")})
+        if ctx.get("sector_score") is not None:
+            cand["pre_score"] = round(
+                cand["pre_score"] + min(3.0, ctx["sector_score"] * 0.6), 1)
+            cand["sector_score"] = ctx["sector_score"]
+    early.sort(key=lambda r: -r["pre_score"])
     return (client, profile, nifty, results, len(ok), near, ok, entries,
-            sector_data)
+            sector_data, early)
 
 
-def refresh_state(now_ist, state, near, picks):
+def refresh_state(now_ist, state, near, picks, early=None,
+                  chain_history=None):
     """Fast run updates cached levels/picks/expiry/fundamentals in place;
     last_full_at_ist is untouched so cache-age mode logic still works.
     The symbol universe is NOT shrunk by a fast run."""
@@ -1441,6 +1556,12 @@ def refresh_state(now_ist, state, near, picks):
                 entry["expiry"] = expiry
             if pick.get("fundamentals"):
                 entry["fundamentals"] = pick["fundamentals"]
+    if chain_history is not None:
+        state["chain_history"] = chain_history
+    for cand in early or []:
+        for entry in state["symbols"]:
+            if entry["symbol"] == cand["symbol"] and cand.get("expiry"):
+                entry["expiry"] = cand["expiry"]
     state["updated_at_ist"] = now_ist.isoformat()
     state["mode"] = "fast"
     write_state(state)
@@ -1493,14 +1614,15 @@ def main(argv=None):
     try:
         if mode == "fast":
             (client, profile, nifty, results, ok_count, near, ok,
-             entries, sector_data) = fast_scan(now_ist, observe, state)
+             entries, sector_data, early) = fast_scan(now_ist, observe,
+                                                      state)
             expiry_by = {s: e.get("expiry") for s, e in entries.items()}
             fund_by = {s: e.get("fundamentals")
                        for s, e in entries.items()}
             info_by = {s: e.get("info") for s, e in entries.items()}
         else:
             (client, profile, nifty, results, ok_count, near, ok,
-             nifty_cache, sector_data) = scan(now_ist, observe)
+             nifty_cache, sector_data, early) = scan(now_ist, observe)
             expiry_by = fund_by = info_by = None
         result.update({"session_ok": True, "profile": profile,
                        "nifty": nifty,
@@ -1510,17 +1632,35 @@ def main(argv=None):
                        "symbols_scanned": ok_count,
                        "symbols_total": len(FO_LIST)})
         near_sorted = sorted(near, key=lambda r: -r["vol_ratio"])
+        chain_history = {}
+        if state and state.get("date") == str(now_ist.date()):
+            chain_history = state.get("chain_history") or {}
+        picks = []
+        if not observe:
+            results.sort(key=lambda p: (
+                p.get("backtest_shadow") is None,
+                p.get("backtest_shadow") != "BT-SHADOW-MOM",
+                -p["score"], -p["vol_ratio"]))
+            picks = enrich_picks(client, results, expiry_by=expiry_by)
+        # Early-warning shadow runs in observe AND entry windows: the
+        # 09:15-09:45 snapshots are the baseline that makes 09:45+
+        # OI-change scoring possible. Never alerts.
+        result["early_warning_shadow"] = enrich_early(
+            client, early, picks, chain_history, expiry_by, now_ist)
+        result["early_warning_meta"].update({
+            "candidates_prefiltered": len(early or []),
+            "snapshots_scored": len(result["early_warning_shadow"]),
+            "baseline_only": sum(
+                1 for r in result["early_warning_shadow"]
+                if r["status"] == "BASELINE_ONLY"),
+            "note": "shadow/paper only; first snapshot baseline-capped; "
+                    "promotion via promotion_gate on fresh journal"})
         if observe:
             result["shortlist"] = enrich_shortlist(client, near_sorted)
             picks = []
             print(f"{mode} observe shortlist {len(result['shortlist'])} "
                   f"of {ok_count} scanned")
         else:
-            results.sort(key=lambda p: (
-                p.get("backtest_shadow") is None,
-                p.get("backtest_shadow") != "BT-SHADOW-MOM",
-                -p["score"], -p["vol_ratio"]))
-            picks = enrich_picks(client, results, expiry_by=expiry_by)
             result["picks"] = picks
             # Near names ride along in the feed too (schema-compatible
             # extra content in the existing shortlist field).
@@ -1533,11 +1673,13 @@ def main(argv=None):
                   f"status {result['status']}")
         if mode == "full":
             new_state = build_state(now_ist, near, picks, ok, nifty_cache,
-                                sector_data)
+                                    sector_data, early=early,
+                                    chain_history=chain_history)
             write_state(new_state)
             result["symbols_cached"] = len(new_state["symbols"])
         else:
-            refresh_state(now_ist, state, near, picks)
+            refresh_state(now_ist, state, near, picks, early=early,
+                          chain_history=chain_history)
     except Exception as exc:
         result.update({"status": "error", "error": sanitize(exc)})
         print(f"error: {result['error']}")
@@ -1652,6 +1794,9 @@ def self_test():
     blob = json.dumps(r)
     assert "accessToken" not in blob and "DHAN_PIN" not in blob
     assert r["mode"] is None and r["shortlist"] == [] and r["picks"] == []
+    assert r["early_warning_shadow"] == []
+    assert r["early_warning_meta"]["alert_allowed"] is False
+    assert oa.self_test() == 0
     # Fast-mode decision: full 09:15/09:30/quarter hours, fast between,
     # stale/missing/yesterday cache -> full, cron-lag quarter -> full.
     def at(hh, mm):
@@ -1735,7 +1880,8 @@ def self_test():
     assert fake[0]["checks"]["sector_aligned"] is True
     print("self-test PASS: TOTP vector, sanitize, CE/PE retest, "
           "regime block, volume gate, observe, result shape, "
-          "full/fast mode decision, state round-trip, sector map/context; "
+          "full/fast mode decision, state round-trip, sector map/context, "
+          "option-accumulation shadow; "
           f"universe {len(FO_LIST)}")
     return 0
 
