@@ -682,6 +682,13 @@ BUNDLE_WEIGHTS = {
     "HEAVY_BUYING_PROXY": 10, "HEAVY_SELLING_PROXY": 10,
     "OC_ACCUMULATION": 12, "STRIKE_CHAIN_FLOW": 8,
     "SECTOR_ALIGNED": 5, "NIFTY_ALIGNED": 5,
+    # Hidden/anomaly layer (Calvin 2026-12-22): things not visible to
+    # the eye -- sudden volume, price about to break, OI+volume+premium
+    # rising together, hidden strike flags, compression, order-book
+    # imbalance. Segregated HIDDEN tag, watch/paper proof only.
+    "HIDDEN_SIGNAL": 6, "VOLUME_ANOMALY": 8,
+    "PRICE_ABOUT_TO_BREAK": 8, "OI_VOLUME_PREMIUM_RISING": 10,
+    "ORDER_BOOK_IMBALANCE": 6,
 }
 
 
@@ -883,12 +890,44 @@ def bundle_candidate(sym, daily, intra, quote, nifty_ch):
             tags.append("HEAVY_BUYING_PROXY" if direction == "CE"
                         else "HEAVY_SELLING_PROXY")
             detail["pressure"] = plabel
+        # Hidden/anomaly detectors (shadow watch only)
+        hidden = []
+        if len(t15) >= 3:
+            prior_vol = [b["volume"] for b in t15[:-1]]
+            avg_bar = sum(prior_vol) / len(prior_vol) if prior_vol else 0
+            last = t15[-1]
+            day_vol = sum(b["volume"] for b in t15) or 1
+            sudden = avg_bar and last["volume"] >= 3 * avg_bar
+            concentrated = sum(b["volume"] for b in t15[-2:]) / day_vol > 0.5
+            if (sudden or (concentrated and vol_ratio >= 2.0)) and \
+                    sign * (last["close"] - last["open"]) > 0:
+                hidden.append("VOLUME_ANOMALY")
+                detail["volume_anomaly_x"] = round(
+                    last["volume"] / avg_bar, 1) if avg_bar else None
+        near_level = abs(curr - level) / level * 100 <= 0.3
+        lvl5 = max(b["high"] for b in hist[-5:]) if direction == "CE" \
+            else min(b["low"] for b in hist[-5:])
+        near_5d = abs(curr - lvl5) / lvl5 * 100 <= 0.3
+        if (near_level or near_5d) and compression <= 0.8 and \
+                vol_ratio >= 1.2 and pts >= 5 and ext_pct <= 0.3:
+            hidden.append("PRICE_ABOUT_TO_BREAK")
+            detail["about_to_break_level"] = round(
+                level if near_level else lvl5, 2)
+            detail["compression_atr"] = round(compression, 2)
+        if ob_share is not None and ob_share >= 0.70:
+            hidden.append("ORDER_BOOK_IMBALANCE")
+            detail["order_book_share"] = round(ob_share, 3)
+        if hidden:
+            tags.extend(hidden)
+            tags.append("HIDDEN_SIGNAL")
+            detail["hidden_tags"] = hidden
         if sign * nifty_ch > 0:
             tags.append("NIFTY_ALIGNED")
         # Require at least one real strategy tag beyond regime/heavy.
         core = [t for t in tags if t not in
                 ("NIFTY_ALIGNED", "HEAVY_BUYING_PROXY",
-                 "HEAVY_SELLING_PROXY", "SECTOR_ALIGNED")]
+                 "HEAVY_SELLING_PROXY", "SECTOR_ALIGNED",
+                 "HIDDEN_SIGNAL", "ORDER_BOOK_IMBALANCE")]
         if not core:
             continue
         score = sum(BUNDLE_WEIGHTS.get(t, 0) for t in tags)
@@ -961,6 +1000,19 @@ def finalize_bundle(bundle, picks, early, sector_data=None, nifty_ch=0.0):
             row["strategies"].append("STRIKE_CHAIN_FLOW")
             row["detail"]["strike_flags"] = flags[:3]
         row["accum_score"] = e.get("accum_score")
+        # Hidden: OI + volume + premium rising together (accumulation
+        # score already requires OI/premium/volume confirmation;
+        # aligned buying strike flags corroborate). Proxy, watch only.
+        buying = [f for f in flags if "buying" in f.get("class", "")]
+        if ((e.get("accum_score") or 0) >= 65 or buying) and \
+                (row.get("vol_ratio") or 0) >= 1.5:
+            for t in ("OI_VOLUME_PREMIUM_RISING", "HIDDEN_SIGNAL"):
+                if t not in row["strategies"]:
+                    row["strategies"].append(t)
+            row["detail"].setdefault("hidden_tags", [])
+            if "OI_VOLUME_PREMIUM_RISING" not in row["detail"]["hidden_tags"]:
+                row["detail"]["hidden_tags"].append(
+                    "OI_VOLUME_PREMIUM_RISING")
     for row in bundle:
         sec = SECTOR_MAP.get(row["symbol"])
         data = (sector_data or {}).get(sec) or {}
@@ -974,6 +1026,7 @@ def finalize_bundle(bundle, picks, early, sector_data=None, nifty_ch=0.0):
             if ctx["sector_shadow"] == "SECTOR-ALIGNED" and \
                     "SECTOR_ALIGNED" not in row["strategies"]:
                 row["strategies"].append("SECTOR_ALIGNED")
+        row["hidden_signal"] = "HIDDEN_SIGNAL" in row["strategies"]
         row["confluence_count"] = len(row["strategies"])
         score = sum(BUNDLE_WEIGHTS.get(t, 0) for t in row["strategies"])
         if (row.get("ext_pct") or 0) > 1.5:
@@ -2478,6 +2531,24 @@ def self_test():
     shadow_only = finalize_bundle([dict(ce_row[0])], [], [], {}, 0.4)
     assert shadow_only[0]["tier"] == "WATCH_SHADOW"
     assert shadow_only[0]["a_plus"] is False
+    # Hidden/anomaly layer: volume anomaly + imbalance + OI rising
+    intra_h = [dict(b) for b in intra]
+    intra_h[-1] = dict(intra_h[-1], volume=600000)
+    hb = bundle_candidate("TEST", daily, intra_h,
+                          {"buy_quantity": 800, "sell_quantity": 200}, 0.4)
+    hce = [r for r in hb if r["direction"] == "CE"][0]
+    assert "VOLUME_ANOMALY" in hce["strategies"], hce
+    assert "ORDER_BOOK_IMBALANCE" in hce["strategies"]
+    assert "HIDDEN_SIGNAL" in hce["strategies"]
+    assert hce["tier"] == "WATCH_SHADOW" and not hce["alert_allowed"]
+    fin_h = finalize_bundle([dict(hce)], [], [{
+        "symbol": "TEST", "direction": "CE", "accum_score": 70,
+        "strike_flags": [{"bias": "bullish",
+                          "class": "call buying/long buildup"}]}],
+        {}, 0.4)
+    assert "OI_VOLUME_PREMIUM_RISING" in fin_h[0]["strategies"]
+    assert fin_h[0]["hidden_signal"] is True
+    assert fin_h[0]["tier"] == "WATCH_SHADOW"  # hidden never entry alone
     print("self-test PASS: TOTP vector, sanitize, CE/PE retest, "
           "regime block, volume gate, observe, result shape, "
           "full/fast mode decision, state round-trip, sector map/context, "
