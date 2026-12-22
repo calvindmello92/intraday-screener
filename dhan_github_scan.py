@@ -51,6 +51,18 @@ change vs prior snapshots stored in the Actions-cache state. First snapshot
 is baseline-only (score capped). Never best_setup/Telegram/live; promotion
 only via option_accumulation.promotion_gate on fresh paper journal.
 
+Unified strategy bundle (Calvin 2026-12-22): ONE scan checks separate
+strategies together -- PDH/PDL break+retest, momentum shallow pullback,
+BOS, trendline break, cup-and-handle approx, volume break, triangle/
+compression, weekly compression break, ORB, VWAP reclaim/rejection,
+gap continuation/fade, heavy buying/selling proxy, option accumulation
++ strike chain flow, sector, Nifty regime. Feed 'bundle' segregates
+candidates with strategy tags, confluence count, probability score
+(confluence score, NOT win %), reward tier + money line when premium
+known, news_flow NOT_CHECKED (Kai checks news in chat). Only main
+system A+ gates can alert; other strategies shadow/watch until paper
+proof.
+
 Writes sanitized dhan_scan_result.json (no secrets/account/token) for
 the workflow to publish to the dhan-results branch. Telegram urgent
 alert optional. Research tool, not advice; Calvin controls execution.
@@ -651,6 +663,336 @@ def pressure(bars, direction):
     return pts, f"{who} proxy {share:.0%} candle-volume, close-loc {loc:.0%}"
 
 
+# ---- unified strategy bundle (Calvin 2026-12-22) ----------------------
+# ONE scan, separate strategies, segregated + ranked by confluence.
+# Every candidate is tagged with each strategy that fired; probability
+# score is an honest confluence score 0-100, NOT a win probability %.
+# Only the main PDH/PDL system can become A+ (existing hard gates);
+# trendline/cup-handle/BOS/ORB/VWAP/gap/volume-break/accumulation are
+# shadow/watch tags until paper journal proof. News flow is checked by
+# Kai in chat (this scan cannot), so news_flow starts NOT_CHECKED and
+# no bundle row is an entry on its own.
+BUNDLE_WEIGHTS = {
+    "PDH_PDL_BREAK_RETEST": 30, "MOMENTUM_SHALLOW_PULLBACK": 26,
+    "BOS": 12, "TRENDLINE_BREAK": 8, "CUP_HANDLE_APPROX": 8,
+    "INVERSE_CUP_HANDLE_APPROX": 8, "VOLUME_BREAK": 10,
+    "TRIANGLE_COMPRESSION": 8, "WEEKLY_COMPRESSION_BREAK": 10,
+    "ORB_BREAK": 8, "VWAP_RECLAIM": 8, "VWAP_REJECTION": 8,
+    "GAP_CONTINUATION": 5, "GAP_FADE_REVERSAL": 5,
+    "HEAVY_BUYING_PROXY": 10, "HEAVY_SELLING_PROXY": 10,
+    "OC_ACCUMULATION": 12, "STRIKE_CHAIN_FLOW": 8,
+    "SECTOR_ALIGNED": 5, "NIFTY_ALIGNED": 5,
+}
+
+
+def _swing_points(vals, kind, k=2):
+    """Indices of local swing highs/lows (k bars each side)."""
+    out = []
+    for i in range(k, len(vals) - k):
+        w = vals[i - k:i + k + 1]
+        if kind == "high" and vals[i] == max(w) and \
+                vals[i] > vals[i - 1] and vals[i] > vals[i + 1]:
+            out.append(i)
+        if kind == "low" and vals[i] == min(w) and \
+                vals[i] < vals[i - 1] and vals[i] < vals[i + 1]:
+            out.append(i)
+    return out
+
+
+def _trendline_break(hist, curr, direction):
+    """Daily trendline break approx: line through the last two swing
+    highs (CE, must be descending resistance) / swing lows (PE,
+    ascending support), extended to today; break = curr beyond line
+    by >0.1% while prior close was on the other side. Shadow tag."""
+    key = "high" if direction == "CE" else "low"
+    vals = [b[key] for b in hist[-60:]]
+    idx = _swing_points(vals, key)
+    if len(idx) < 2:
+        return None
+    i1, i2 = idx[-2], idx[-1]
+    if i2 - i1 < 3:
+        return None
+    slope = (vals[i2] - vals[i1]) / (i2 - i1)
+    if direction == "CE" and slope >= 0:
+        return None  # not descending resistance
+    if direction == "PE" and slope <= 0:
+        return None
+    line_now = vals[i2] + slope * (len(vals) - i2)
+    prev_close = hist[-1]["close"]
+    sign = 1 if direction == "CE" else -1
+    if sign * (curr - line_now) > 0.001 * curr and \
+            sign * (prev_close - (line_now - slope)) <= 0.002 * curr:
+        return round(line_now, 2)
+    return None
+
+
+def _cup_handle(hist, curr, direction):
+    """Cup-and-handle APPROXIMATION on daily bars (labelled approx,
+    shadow only): rim high, >=8% rounded dip, recovery to within 2%
+    of rim, shallow handle pullback <=6%, curr breaking handle high
+    toward/through rim. PE = inverse mirror. Needs >=40 daily bars."""
+    if len(hist) < 40:
+        return None
+    bars = hist[-70:]
+    sign = 1 if direction == "CE" else -1
+    # Work in signed space so CE logic mirrors for PE.
+    hi = [sign * (b["high"] if direction == "CE" else -b["low"])
+          for b in bars]
+    lo = [sign * (b["low"] if direction == "CE" else -b["high"])
+          for b in bars]
+    cl = [sign * b["close"] for b in bars]
+    rim_i = max(range(len(bars) - 10), key=lambda i: hi[i])
+    rim = hi[rim_i]
+    if rim <= 0:
+        return None
+    after = lo[rim_i:]
+    dip = min(after)
+    dip_i = rim_i + after.index(dip)
+    depth = (rim - dip) / abs(rim) * 100
+    if depth < 8 or depth > 45 or dip_i >= len(bars) - 3:
+        return None
+    # Recovery: closes climbed back to within 2% of rim after the dip.
+    rec = cl[dip_i:]
+    if max(rec) < rim * 0.98:
+        return None
+    # Handle: last 3-10 bars pulled back <=6% from recovery high and
+    # curr breaks the handle high, still near rim (not extended >3%).
+    handle = bars[-8:]
+    h_hi = max(sign * (b["high"] if direction == "CE" else -b["low"])
+               for b in handle[:-1]) if len(handle) > 1 else None
+    cur_s = sign * curr
+    if h_hi is None or cur_s <= h_hi or cur_s > rim * 1.03:
+        return None
+    if (max(rec) - min(cl[-8:])) / abs(rim) * 100 > 6:
+        return None
+    return {"rim": round(sign * rim, 2), "depth_pct": round(depth, 1)}
+
+
+def bundle_candidate(sym, daily, intra, quote, nifty_ch):
+    """Segregated bundle rows (0-2, one per direction) with strategy
+    tags + confluence probability score. Cheap: reuses fetched bars."""
+    if len(daily) < 25 or len(intra) < 2:
+        return []
+    today = intra[-1]["ts"].date()
+    t15 = [b for b in intra if b["ts"].date() == today]
+    if len(t15) < 2:
+        return []
+    hist = daily[:-1] if daily[-1]["ts"].date() == today else daily
+    prev = hist[-1]
+    pdh, pdl, prev_close = prev["high"], prev["low"], prev["close"]
+    curr = t15[-1]["close"]
+    avg5 = sum(b["volume"] for b in daily[-6:-1]) / 5 \
+        if len(daily) >= 6 else 0
+    elapsed = (t15[-1]["ts"].hour * 60 + t15[-1]["ts"].minute) - 555 + 15
+    frac = min(1.0, max(15 / 375, elapsed / 375))
+    vol_ratio = (sum(b["volume"] for b in t15) / (avg5 * frac)) \
+        if avg5 > 0 else 0
+    vw = vwap(t15)
+    atr = atr14(daily)
+    gap = (t15[0]["open"] - prev_close) / prev_close * 100 \
+        if prev_close else 0
+    day_range = max(b["high"] for b in t15) - min(b["low"] for b in t15)
+    compression = day_range / atr if atr else 9.9
+    rows = []
+    for direction in ("CE", "PE"):
+        sign = 1 if direction == "CE" else -1
+        level = pdh if direction == "CE" else pdl
+        tags, detail = [], {}
+        ext_pct = sign * (curr - level) / level * 100  # +ve = broken
+        if 0 < ext_pct <= 3.0 and sign * (curr - vw) > 0 \
+                and vol_ratio > 1.0:
+            tags.append("PDH_PDL_BREAK_RETEST")  # refined by pick merge
+            detail["level"] = round(level, 2)
+        # BOS: 15m close beyond prior intraday swing + beyond 5D level
+        prior = t15[:-1]
+        if len(prior) >= 4:
+            swing = max(b["high"] for b in prior) if direction == "CE" \
+                else min(b["low"] for b in prior)
+            lvl5 = max(b["high"] for b in hist[-5:]) \
+                if direction == "CE" else min(b["low"] for b in hist[-5:])
+            if sign * (curr - swing) > 0 and sign * (curr - lvl5) > 0:
+                tags.append("BOS")
+                detail["bos_level"] = round(lvl5, 2)
+        tl = _trendline_break(hist, curr, direction)
+        if tl is not None and sign * (curr - vw) > 0:
+            tags.append("TRENDLINE_BREAK")
+            detail["trendline"] = tl
+        cup = _cup_handle(hist, curr, direction)
+        if cup and sign * (curr - vw) > 0:
+            tags.append("CUP_HANDLE_APPROX" if direction == "CE"
+                        else "INVERSE_CUP_HANDLE_APPROX")
+            detail["cup"] = cup
+        # Volume break: pace >=2x and last bar volume spike in direction
+        if vol_ratio >= 2.0 and len(t15) >= 3:
+            prior_vol = [b["volume"] for b in t15[:-1]]
+            avg_bar = sum(prior_vol) / len(prior_vol) if prior_vol else 0
+            last = t15[-1]
+            if avg_bar and last["volume"] >= 1.8 * avg_bar and \
+                    sign * (last["close"] - last["open"]) > 0:
+                tags.append("VOLUME_BREAK")
+        # Triangle/compression: coiled + narrowing + near level
+        if compression <= 0.8 and len(t15) >= 6:
+            half = len(t15) // 2
+            r1 = max(b["high"] for b in t15[:half]) - \
+                min(b["low"] for b in t15[:half])
+            r2 = max(b["high"] for b in t15[half:]) - \
+                min(b["low"] for b in t15[half:])
+            if r2 < r1 and abs(curr - level) / level * 100 <= 0.6 \
+                    and vol_ratio >= 1.0:
+                tags.append("TRIANGLE_COMPRESSION")
+                detail["compression_atr"] = round(compression, 2)
+        # Weekly compression break: tight 5D range vs ATR, break 5D lvl
+        w_hi = max(b["high"] for b in hist[-5:])
+        w_lo = min(b["low"] for b in hist[-5:])
+        if atr and (w_hi - w_lo) / atr <= 2.2:
+            wlvl = w_hi if direction == "CE" else w_lo
+            if 0 < sign * (curr - wlvl) / wlvl * 100 <= 2.0 \
+                    and vol_ratio >= 1.5:
+                tags.append("WEEKLY_COMPRESSION_BREAK")
+        # ORB: break of first-15m range, held, correct VWAP side
+        orb_hi, orb_lo = t15[0]["high"], t15[0]["low"]
+        orb_lvl = orb_hi if direction == "CE" else orb_lo
+        if len(t15) >= 3 and sign * (curr - orb_lvl) > 0 and \
+                sign * (t15[-2]["close"] - orb_lvl) > 0 and \
+                sign * (curr - vw) > 0 and vol_ratio >= 1.0:
+            tags.append("ORB_BREAK")
+            detail["orb_level"] = round(orb_lvl, 2)
+        # VWAP reclaim (CE) / rejection (PE): crossed in last 3 bars
+        if len(t15) >= 4:
+            closes = [b["close"] for b in t15[-4:]]
+            crossed = any(sign * (c - vw) <= 0 for c in closes[:-1]) \
+                and sign * (curr - vw) > 0
+            if crossed and vol_ratio >= 1.0:
+                tags.append("VWAP_RECLAIM" if direction == "CE"
+                            else "VWAP_REJECTION")
+        gap_dir = gap if direction == "CE" else -gap
+        if 0.5 < gap_dir <= 1.5 and ext_pct > 0 and vol_ratio >= 1.5:
+            tags.append("GAP_CONTINUATION")
+        if gap_dir < -1.0 and sign * (curr - vw) > 0 \
+                and sign * (curr - t15[0]["open"]) > 0 \
+                and vol_ratio >= 1.5:
+            tags.append("GAP_FADE_REVERSAL")
+        pts, plabel = pressure(t15, direction)
+        ob_share = None
+        if quote:
+            buy = float(quote.get("buy_quantity") or 0)
+            sell = float(quote.get("sell_quantity") or 0)
+            if buy + sell > 0:
+                ob_share = (buy if direction == "CE" else sell) / (buy + sell)
+        if pts >= 10 or (ob_share is not None and ob_share >= 0.65):
+            tags.append("HEAVY_BUYING_PROXY" if direction == "CE"
+                        else "HEAVY_SELLING_PROXY")
+            detail["pressure"] = plabel
+        if sign * nifty_ch > 0:
+            tags.append("NIFTY_ALIGNED")
+        # Require at least one real strategy tag beyond regime/heavy.
+        core = [t for t in tags if t not in
+                ("NIFTY_ALIGNED", "HEAVY_BUYING_PROXY",
+                 "HEAVY_SELLING_PROXY", "SECTOR_ALIGNED")]
+        if not core:
+            continue
+        score = sum(BUNDLE_WEIGHTS.get(t, 0) for t in tags)
+        if ext_pct > 1.5:
+            score -= 10  # extended/chasing penalty
+        if vol_ratio < 1.0:
+            score -= 8
+        rows.append({
+            "symbol": sym, "direction": direction, "curr": round(curr, 2),
+            "strategies": tags, "confluence_count": len(tags),
+            "probability_score": max(0, min(100, int(score))),
+            "probability_note": "confluence score, not win %",
+            "tier": "WATCH_SHADOW", "a_plus": False,
+            "news_flow": "NOT_CHECKED_IN_SCAN_KAI_CHECKS",
+            "vol_ratio": round(vol_ratio, 2), "vwap": round(vw, 2),
+            "gap_pct": round(gap, 2), "ext_pct": round(ext_pct, 2),
+            "detail": detail, "alert_allowed": False})
+    return rows
+
+
+def finalize_bundle(bundle, picks, early, sector_data=None, nifty_ch=0.0):
+    """Merge pick/accumulation/sector evidence into bundle rows, rank
+    segregated: A+ candidate first, then probability score, confluence,
+    reward tier. Returns top 15. Shadow rows never alert_allowed."""
+    by_key = {(r["symbol"], r["direction"]): r for r in bundle}
+    for p in picks or []:
+        direction = "CE" if p["direction"].endswith("CE") else "PE"
+        row = by_key.get((p["symbol"], direction))
+        if row is None:
+            row = {"symbol": p["symbol"], "direction": direction,
+                   "curr": p.get("entry"), "strategies": [],
+                   "confluence_count": 0, "probability_score": 0,
+                   "probability_note": "confluence score, not win %",
+                   "tier": "WATCH_SHADOW", "a_plus": False,
+                   "news_flow": "NOT_CHECKED_IN_SCAN_KAI_CHECKS",
+                   "vol_ratio": p.get("vol_ratio"), "vwap": p.get("vwap"),
+                   "gap_pct": p.get("gap_pct"), "ext_pct": p.get("ext_pct"),
+                   "detail": {}, "alert_allowed": False}
+            bundle.append(row)
+            by_key[(p["symbol"], direction)] = row
+        main_tag = "MOMENTUM_SHALLOW_PULLBACK" \
+            if p.get("variant") == "MOMENTUM" else "PDH_PDL_BREAK_RETEST"
+        if "PDH_PDL_BREAK_RETEST" in row["strategies"] \
+                and main_tag != "PDH_PDL_BREAK_RETEST":
+            row["strategies"].remove("PDH_PDL_BREAK_RETEST")
+        if main_tag not in row["strategies"]:
+            row["strategies"].append(main_tag)
+        row["pick_score"] = p.get("score")
+        row["backtest_shadow"] = p.get("backtest_shadow")
+        row["reward_tier"] = p.get("reward_tier") or reward_tier(p)
+        opt = p.get("option") or {}
+        if opt:
+            row["money_line"] = money_line(opt)
+            row.update(money_amounts(opt) or {})
+            row["room_r"] = opt.get("room_r")
+        row["a_plus"] = bool(p.get("a_plus")) or a_plus_qualifies(p)
+        if row["a_plus"]:
+            row["tier"] = "A_PLUS_CANDIDATE_NEWS_CHECK_PENDING"
+    for e in early or []:
+        row = by_key.get((e["symbol"], e["direction"]))
+        if row is None:
+            continue
+        if (e.get("accum_score") or 0) >= 50 and \
+                "OC_ACCUMULATION" not in row["strategies"]:
+            row["strategies"].append("OC_ACCUMULATION")
+        flags = [f for f in (e.get("strike_flags") or [])
+                 if f.get("bias") == ("bullish" if row["direction"] == "CE"
+                                      else "bearish")]
+        if flags and "STRIKE_CHAIN_FLOW" not in row["strategies"]:
+            row["strategies"].append("STRIKE_CHAIN_FLOW")
+            row["detail"]["strike_flags"] = flags[:3]
+        row["accum_score"] = e.get("accum_score")
+    for row in bundle:
+        sec = SECTOR_MAP.get(row["symbol"])
+        data = (sector_data or {}).get(sec) or {}
+        if data.get("day_ch_pct") is not None:
+            ctx = sector_context(row["symbol"], row["direction"],
+                                 data["day_ch_pct"], nifty_ch,
+                                 source=data.get("source"),
+                                 breadth_up_pct=data.get("breadth_up_pct"))
+            row["sector"] = sec
+            row["sector_shadow"] = ctx["sector_shadow"]
+            if ctx["sector_shadow"] == "SECTOR-ALIGNED" and \
+                    "SECTOR_ALIGNED" not in row["strategies"]:
+                row["strategies"].append("SECTOR_ALIGNED")
+        row["confluence_count"] = len(row["strategies"])
+        score = sum(BUNDLE_WEIGHTS.get(t, 0) for t in row["strategies"])
+        if (row.get("ext_pct") or 0) > 1.5:
+            score -= 10
+        if (row.get("vol_ratio") or 0) < 1.0:
+            score -= 8
+        if row.get("a_plus"):
+            score += 15
+        row["probability_score"] = max(0, min(100, int(score)))
+    bundle.sort(key=lambda r: (not r["a_plus"],
+                               -r["probability_score"],
+                               -r["confluence_count"],
+                               r.get("reward_tier") != "HIGH",
+                               -(r.get("vol_ratio") or 0)))
+    for i, row in enumerate(bundle[:15], 1):
+        row["bundle_rank"] = i
+    return bundle[:15]
+
+
 def evaluate(sym, daily, intra, quote, nifty_ch, now_ist, observe=False):
     """Return pick dict, shortlist dict (observe), or None. Both sides."""
     if len(daily) < 25 or len(intra) < 2:
@@ -1004,7 +1346,12 @@ def base_result(now_ist, status):
             "mode": None, "cache_age_sec": None, "symbols_cached": 0,
             "nifty": None, "sectors": {}, "shortlist": [], "picks": [],
             "best_setup": None, "alert_key": None,
-            "early_warning_shadow": [],
+            "early_warning_shadow": [], "bundle": [],
+            "bundle_meta": {"strategies": sorted(BUNDLE_WEIGHTS),
+                            "note": "one scan, separate strategies, "
+                                    "segregated+ranked; probability_score "
+                                    "is confluence score not win %; only "
+                                    "main A+ gates alert, rest shadow"},
             "early_warning_meta": {"tag": oa.SHADOW_TAG,
                                    "status": "SHADOW_ONLY",
                                    "alert_allowed": False,
@@ -1185,8 +1532,10 @@ def scan(now_ist, observe):
                     quotes[sym] = q
     except Exception:
         quotes = {}
-    results, near, early = [], [], []
+    results, near, early, bundle = [], [], [], []
     for sym, (info, daily, intra) in ok.items():
+        bundle.extend(bundle_candidate(sym, daily, intra,
+                                       quotes.get(sym), nifty_ch))
         cand = oa.prefilter_candidate(sym, daily, intra, quotes.get(sym),
                                       nifty_ch)
         if cand:
@@ -1233,7 +1582,7 @@ def scan(now_ist, observe):
             cand["sector_score"] = ctx["sector_score"]
     early.sort(key=lambda r: -r["pre_score"])
     return (client, profile, nifty, results, len(ok), near, ok,
-            nifty_cache, sector_data, early)
+            nifty_cache, sector_data, early, bundle)
 
 
 # ---- fast trigger mode: cached shortlist state -------------------------
@@ -1606,8 +1955,10 @@ def fast_scan(now_ist, observe, state):
                     quotes[sym] = q
     except Exception:
         quotes = {}
-    results, near, early = [], [], []
+    results, near, early, bundle = [], [], [], []
     for sym, (info, daily, intra) in ok.items():
+        bundle.extend(bundle_candidate(sym, daily, intra,
+                                       quotes.get(sym), nifty_ch))
         cand = oa.prefilter_candidate(sym, daily, intra, quotes.get(sym),
                                       nifty_ch)
         if cand:
@@ -1659,7 +2010,7 @@ def fast_scan(now_ist, observe, state):
             cand["sector_score"] = ctx["sector_score"]
     early.sort(key=lambda r: -r["pre_score"])
     return (client, profile, nifty, results, len(ok), near, ok, entries,
-            sector_data, early)
+            sector_data, early, bundle)
 
 
 def refresh_state(now_ist, state, near, picks, early=None,
@@ -1743,15 +2094,16 @@ def main(argv=None):
     try:
         if mode == "fast":
             (client, profile, nifty, results, ok_count, near, ok,
-             entries, sector_data, early) = fast_scan(now_ist, observe,
-                                                      state)
+             entries, sector_data, early, bundle) = fast_scan(
+                now_ist, observe, state)
             expiry_by = {s: e.get("expiry") for s, e in entries.items()}
             fund_by = {s: e.get("fundamentals")
                        for s, e in entries.items()}
             info_by = {s: e.get("info") for s, e in entries.items()}
         else:
             (client, profile, nifty, results, ok_count, near, ok,
-             nifty_cache, sector_data, early) = scan(now_ist, observe)
+             nifty_cache, sector_data, early, bundle) = scan(now_ist,
+                                                             observe)
             expiry_by = fund_by = info_by = None
         result.update({"session_ok": True, "profile": profile,
                        "nifty": nifty,
@@ -1786,6 +2138,9 @@ def main(argv=None):
                     "promotion via promotion_gate on fresh journal"})
         if observe:
             result["shortlist"] = enrich_shortlist(client, near_sorted)
+            result["bundle"] = finalize_bundle(
+                bundle, [], result["early_warning_shadow"],
+                sector_data, (nifty or {}).get("day_ch_pct") or 0.0)
             picks = []
             print(f"{mode} observe shortlist {len(result['shortlist'])} "
                   f"of {ok_count} scanned")
@@ -1798,6 +2153,9 @@ def main(argv=None):
                 for r in near_sorted[:10]]
             finalize_best(client, result, picks, now_ist,
                           fund_by=fund_by, info_by=info_by)
+            result["bundle"] = finalize_bundle(
+                bundle, picks, result["early_warning_shadow"],
+                sector_data, (nifty or {}).get("day_ch_pct") or 0.0)
             print(f"{mode} scanned {ok_count}, picks {len(picks)}, "
                   f"status {result['status']}")
         if mode == "full":
@@ -2067,10 +2425,63 @@ def self_test():
                                     "breadth_up_pct": 75}}, 0.2)
     assert fake[0]["sector_shadow"] == "SECTOR-ALIGNED"
     assert fake[0]["checks"]["sector_aligned"] is True
+    # Unified bundle: trendline + volume break + cup approx + ranking
+    import datetime as _dt
+    def _dbar(i, o, h, l, c, v=100000):
+        return {"ts": _dt.datetime(2026, 9, 1, tzinfo=IST)
+                + _dt.timedelta(days=i),
+                "open": o, "high": h, "low": l, "close": c, "volume": v}
+    # Descending resistance swing highs 120 -> 112, curr breaks line
+    tl_daily = [_dbar(i, 100, 101, 99, 100) for i in range(60)]
+    tl_daily[40] = _dbar(40, 118, 120, 117, 118)
+    tl_daily[50] = _dbar(50, 110, 112, 109, 110)
+    tl_daily[59] = _dbar(59, 104, 105, 103, 104)  # prev close below line
+    assert _trendline_break(tl_daily, 110.0, "CE") is not None
+    assert _trendline_break(tl_daily, 100.0, "CE") is None
+    # Cup approx: rim 120, dip 100 (-16.7%), recovery, handle, break
+    cup_daily = [_dbar(i, 110, 112, 108, 110) for i in range(70)]
+    cup_daily[20] = _dbar(20, 118, 120, 117, 119)
+    for i in range(21, 40):
+        px = 119 - (i - 20) * 1.0
+        cup_daily[i] = _dbar(i, px, px + 1, px - 1, px)
+    for i in range(40, 62):
+        px = 100 + (i - 39) * 0.85
+        cup_daily[i] = _dbar(i, px, px + 1, px - 1, px)
+    for i in range(62, 70):
+        cup_daily[i] = _dbar(i, 117, 118.5, 116, 117.5)
+    assert _cup_handle(cup_daily, 119.0, "CE") is not None, \
+        _cup_handle(cup_daily, 119.0, "CE")
+    assert _cup_handle(cup_daily[:30], 119.0, "CE") is None  # too short
+    # Bundle candidate on the CE retest fixture: tags + honest score
+    brows = bundle_candidate("TEST", daily, intra,
+                             {"buy_quantity": 700, "sell_quantity": 300},
+                             0.4)
+    ce_row = [r for r in brows if r["direction"] == "CE"]
+    assert ce_row and "PDH_PDL_BREAK_RETEST" in ce_row[0]["strategies"]
+    assert ce_row[0]["probability_score"] > 30
+    assert ce_row[0]["news_flow"].startswith("NOT_CHECKED")
+    assert ce_row[0]["alert_allowed"] is False
+    assert ce_row[0]["tier"] == "WATCH_SHADOW"  # bundle alone never A+
+    # Volume break tag: last bar spike
+    intra_vb = [dict(b) for b in intra]
+    intra_vb[-1] = dict(intra_vb[-1], volume=400000)
+    vb = bundle_candidate("TEST", daily, intra_vb, None, 0.4)
+    assert any("VOLUME_BREAK" in r["strategies"] for r in vb), vb
+    # finalize_bundle segregation: A+ candidate ranks first, money line
+    fake_pick = dict(aplus)
+    ranked_b = finalize_bundle(
+        [dict(ce_row[0])], [fake_pick], [], {}, 0.4)
+    assert ranked_b[0]["a_plus"] is True
+    assert ranked_b[0]["tier"].startswith("A_PLUS_CANDIDATE")
+    assert "Investment" in ranked_b[0]["money_line"]
+    assert ranked_b[0]["bundle_rank"] == 1
+    shadow_only = finalize_bundle([dict(ce_row[0])], [], [], {}, 0.4)
+    assert shadow_only[0]["tier"] == "WATCH_SHADOW"
+    assert shadow_only[0]["a_plus"] is False
     print("self-test PASS: TOTP vector, sanitize, CE/PE retest, "
           "regime block, volume gate, observe, result shape, "
           "full/fast mode decision, state round-trip, sector map/context, "
-          "option-accumulation shadow; "
+          "option-accumulation shadow, strategy bundle; "
           f"universe {len(FO_LIST)}")
     return 0
 
