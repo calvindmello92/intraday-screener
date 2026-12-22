@@ -15,11 +15,16 @@ Scan (simplified core of Calvin's screener.py, stdlib only):
 CE = PDH breakout + retest above VWAP, buyers in control;
 PE = PDL breakdown + retest below VWAP, sellers in control.
 Volume pace above last-1-week average, Nifty regime block, gap rules,
-extension cap, ATR stop check, candidate score >= 65. Telegram/best_setup
-only for A+ paper gate: backtest-shadow tagged (BT-SHADOW-MOM first, then
-BT-SHADOW-A) + volume >=1.5x + risk >=0.5% + beyond 5-day chain + exact
-live Dhan premium bid/ask (spread <=10%) within caps. Untagged candidates
-stay silent in the feed picks list, never Telegram. Observe shortlist
+extension cap, ATR stop check, candidate score >= 65. best_setup only
+for A+ paper gate: score >=70/75 + backtest-shadow tagged (BT-SHADOW-MOM
+first, then BT-SHADOW-A) + volume >=1.5x + risk >=0.5% + beyond 5-day
+chain + room >=1.5R to nearest option wall/20-day shelf + not extended
+>1.2% beyond PDH/PDL without a retest + exact live Dhan premium bid/ask
+(spread <=10%) within caps. Telegram ✅ URGENT additionally requires
+news_checked (this scan cannot check news, so Telegram urgent is
+suppressed and the candidate stays in the feed for Kai's news check in
+chat -- PFC 2026-12-22 false A+ fix). Untagged/failed candidates stay
+silent in the feed picks list, never Telegram. Observe shortlist
 09:15-09:45 IST (no entry), entry window 09:45-11:30 IST.
 Sector strength confluence (shadow tag/score, no hard block): sector
 index day change vs Nifty, constituent-median fallback, breadth.
@@ -816,6 +821,8 @@ def evaluate(sym, daily, intra, quote, nifty_ch, now_ist, observe=False):
             "level": round(level, 2), "vwap": round(vw, 2),
             "vol_ratio": round(vol_ratio, 2), "pressure": label,
             "gap_pct": round(gap, 2), "ext_pct": round(ext_pct, 2),
+            "shelf_level": round(highs20 if direction == "CE"
+                                 else lows20, 2),
             "backtest_shadow": bt_shadow,
             "risk_pct": round(risk_pct, 3), "chain5": chain5,
             "checks": {"break_hold": True, "retest": variant == "RETEST",
@@ -877,6 +884,28 @@ def option_plan(client, info, pick, expiry=None):
             "call_wall": max(cw, key=lambda x: x[1])[0] if cw else None,
             "put_wall": max(pw, key=lambda x: x[1])[0] if pw else None,
             "spot": spot, "_chain_snapshot": snap}
+    # Room gate (PFC 2026-12-22): R to nearest opposing wall, capped by
+    # the 20-day shelf when it still sits ahead of entry. TP1 is 1.5R,
+    # so room <1.5R means TP1 sits beyond the wall -- not A+.
+    is_ce = pick["direction"].endswith("CE")
+    wall = plan["call_wall"] if is_ce else plan["put_wall"]
+    plan["room_wall"] = wall
+    if wall and stock_risk > 0:
+        wall_room = ((wall - pick["entry"]) if is_ce
+                     else (pick["entry"] - wall)) / stock_risk
+        shelf = pick.get("shelf_level")
+        shelf_room = None
+        if shelf and ((is_ce and shelf > pick["entry"])
+                      or (not is_ce and shelf < pick["entry"])):
+            shelf_room = abs(shelf - pick["entry"]) / stock_risk
+        plan["wall_room_r"] = round(wall_room, 2)
+        plan["shelf_room_r"] = (round(shelf_room, 2)
+                                if shelf_room is not None else None)
+        plan["room_r"] = round(min(
+            wall_room, shelf_room if shelf_room is not None
+            else wall_room), 2)
+    else:
+        plan["wall_room_r"] = plan["shelf_room_r"] = plan["room_r"] = None
     if entry_prem and delta and lot:
         prem_risk = delta * stock_risk
         plan.update({
@@ -1278,18 +1307,28 @@ def enrich_shortlist(client, near_sorted):
 
 
 def a_plus_qualifies(pick):
-    """A+ paper gate for best_setup + Telegram (silent otherwise).
-    GitHub simplified score max ~75, so A+ is the agreed shadow criteria,
-    not the local 88/105: tagged MOM/A, vol>=1.5x, risk>=0.5%, 5-day
-    chain, derivative verified, exact live premium bid/ask spread<=10%,
-    delta/lot/SL/TP premiums present, within premium/risk caps."""
+    """A+ paper gate for best_setup (silent otherwise).
+    GitHub simplified score max 75, so A+ is score>=70/75 plus the agreed
+    shadow criteria, not the local 88/105: tagged MOM/A, vol>=1.5x,
+    risk>=0.5%, 5-day chain, room>=1.5R to nearest wall/shelf, not
+    extended >1.2% beyond PDH/PDL without a retest, derivative verified,
+    exact live premium bid/ask spread<=10%, delta/lot/SL/TP premiums
+    present, within premium/risk caps. (PFC 2026-12-22: score 69,
+    ext 1.58% MOMENTUM no retest, room 1.05R to 300 put wall -- the old
+    gate called that A+ and Telegrammed it; every clause below that PFC
+    fails is a hard gate, a caution label does not cure it.)"""
     opt = pick.get("option") or {}
     bid, ask = opt.get("premium_bid"), opt.get("premium_ask")
+    ext_ok = ((pick.get("ext_pct") or 0) <= 1.2
+              or pick.get("variant") == "RETEST")
     return bool(
-        pick.get("backtest_shadow") in ("BT-SHADOW-MOM", "BT-SHADOW-A")
+        (pick.get("score") or 0) >= 70
+        and pick.get("backtest_shadow") in ("BT-SHADOW-MOM", "BT-SHADOW-A")
         and (pick.get("vol_ratio") or 0) >= 1.5
         and (pick.get("risk_pct") or 0) >= 0.5
         and pick.get("chain5")
+        and ext_ok
+        and (opt.get("room_r") or 0) >= 1.5
         and (pick.get("checks") or {}).get("derivative_verified")
         and opt.get("within_caps") and opt.get("premium_entry")
         and bid and ask and ask >= bid
@@ -1298,6 +1337,22 @@ def a_plus_qualifies(pick):
         and opt.get("premium_sl_est") and opt.get("premium_tp1_est")
         and opt.get("premium_tp2_est")
         and opt.get("strike") and opt.get("expiry"))
+
+
+def telegram_qualifies(pick):
+    """✅ URGENT Telegram gate = A+ gate + news checked + the contract
+    in the message is exactly the feed option block (strike side matches
+    direction, premium entry is the live ask). This scan never checks
+    news (checks.news_checked=False), so Telegram urgent stays suppressed
+    and the A+ candidate rides the feed for Kai's news/location check in
+    chat before any urgent alert there."""
+    opt = pick.get("option") or {}
+    side = "CE" if pick.get("direction", "").endswith("CE") else "PE"
+    return bool(
+        a_plus_qualifies(pick)
+        and (pick.get("checks") or {}).get("news_checked")
+        and opt.get("side") == side
+        and opt.get("premium_entry") == opt.get("premium_ask"))
 
 
 def enrich_picks(client, results_sorted, expiry_by=None):
@@ -1412,6 +1467,10 @@ def finalize_best(client, result, picks, now_ist, fund_by=None,
     result["alert_key"] = (f"{now_ist.date()}:{best['symbol']}:"
                            f"{best['direction']}:{best['variant']}")
     result["telegram_sent"] = maybe_telegram(best, now_ist)
+    if not result["telegram_sent"] and not telegram_qualifies(best):
+        result["telegram_blocked_reason"] = (
+            "news not checked in GitHub scan; A+ candidate in feed for "
+            "Kai check in chat, no Telegram urgent")
     return best
 
 
@@ -1702,10 +1761,12 @@ def maybe_telegram(best, now_ist):
     key = f"{best['symbol']}:{best['direction']}:{best['variant']}"
     if key in state["keys"]:
         return False
+    if not telegram_qualifies(best):
+        return False  # no urgent without news check; dedupe not consumed
     opt = best.get("option") or {}
     msg = (f"✅ URGENT — TAKE ORDER CHECK NOW ✅\n"
            f"A+ PAPER {best.get('backtest_shadow')} | "
-           f"{best['symbol']} {best['direction']} score {best['score']} "
+           f"{best['symbol']} {best['direction']} score {best['score']}/75 "
            f"{best['setup']}\nStock entry {best['entry']} SL {best['sl']} "
            f"TP1 {best['tp1']} TP2 {best['tp2']}\n"
            f"Option {opt.get('strike')} {opt.get('side')} exp "
@@ -1719,9 +1780,10 @@ def maybe_telegram(best, now_ist):
            f"{best.get('sector_day_ch_pct')}% vs Nifty "
            f"{best.get('sector_vs_nifty_pct')}% "
            f"({best.get('sector_shadow')}, shadow)\n"
-           f"Vol {best['vol_ratio']}x | "
-           f"{best['pressure']} | Data: Dhan API | news NOT checked, "
-           f"Kai check before order")
+           f"Vol {best['vol_ratio']}x | room "
+           f"{opt.get('room_r')}R to wall {opt.get('room_wall')} | "
+           f"{best['pressure']} | Data: Dhan API "
+           f"{now_ist:%H:%M} IST | news checked")
     sent = send_telegram(msg)
     if sent:
         state["keys"].append(key)
@@ -1860,15 +1922,54 @@ def self_test():
     assert ctx_pe["sector_shadow"] == "SECTOR-AGAINST"
     assert sector_context("ALKEM", "CE", None, 0.3)["sector_shadow"] == "SECTOR-N/A"
     assert _median([1.0, 3.0, 2.0]) == 2.0 and _median([]) is None
-    aplus = {"backtest_shadow": "BT-SHADOW-MOM", "vol_ratio": 2.0,
-             "risk_pct": 0.6, "chain5": True,
-             "checks": {"derivative_verified": True},
-             "option": {"within_caps": True, "premium_entry": 50,
-                        "premium_bid": 49, "premium_ask": 50,
-                        "delta": 0.5, "lot": 100, "premium_sl_est": 40,
-                        "premium_tp1_est": 65, "premium_tp2_est": 75,
-                        "strike": 100, "expiry": "2026-12-31"}}
+    # WAAREEENER 2026-12-22 (must still pass): RETEST, score 72/75,
+    # ext 2.03% but retest formed, vol 3.01x, room ~2.0R to 1900 wall.
+    aplus = {"symbol": "WAAREEENER", "direction": "BUY PE",
+             "variant": "RETEST", "score": 72, "ext_pct": 2.03,
+             "backtest_shadow": "BT-SHADOW-A", "vol_ratio": 3.01,
+             "risk_pct": 1.25, "chain5": True,
+             "checks": {"derivative_verified": True,
+                        "news_checked": False},
+             "option": {"within_caps": True, "premium_entry": 63.6,
+                        "premium_bid": 62.6, "premium_ask": 63.6,
+                        "delta": 0.572, "lot": 175, "premium_sl_est": 49.6,
+                        "premium_tp1_est": 83.1, "premium_tp2_est": 96.5,
+                        "strike": 1980, "side": "PE", "room_r": 2.0,
+                        "room_wall": 1900, "expiry": "2026-12-29"}}
     assert a_plus_qualifies(aplus)
+    # News unchecked in GitHub scan: feed candidate, NO Telegram urgent.
+    assert not telegram_qualifies(aplus)
+    checked = json.loads(json.dumps(aplus))
+    checked["checks"]["news_checked"] = True
+    assert telegram_qualifies(checked)
+    mismatch = json.loads(json.dumps(checked))
+    mismatch["option"]["premium_entry"] = 5.2  # != ask: stale contract
+    assert not telegram_qualifies(mismatch)
+    # PFC 2026-12-22 false A+ (must reject): score 69, MOMENTUM ext
+    # 1.58% no retest, room 1.05R to 300 put wall, news not checked.
+    pfc = {"symbol": "PFC", "direction": "BUY PE", "variant": "MOMENTUM",
+           "score": 69, "ext_pct": 1.58,
+           "backtest_shadow": "BT-SHADOW-MOM", "vol_ratio": 2.8,
+           "risk_pct": 0.8, "chain5": True,
+           "checks": {"derivative_verified": True, "news_checked": False},
+           "option": {"within_caps": True, "premium_entry": 5.2,
+                      "premium_bid": 5.1, "premium_ask": 5.2,
+                      "delta": 0.551, "lot": 1300, "premium_sl_est": 3.83,
+                      "premium_tp1_est": 7.25, "premium_tp2_est": 8.62,
+                      "strike": 305, "side": "PE", "room_r": 1.05,
+                      "room_wall": 300, "expiry": "2026-12-29"}}
+    assert not a_plus_qualifies(pfc)
+    assert not telegram_qualifies(pfc)
+    # Each PFC failure alone is a hard gate, not a caution:
+    for fix in ({"score": 72}, {"ext_pct": 0.5},
+                {"variant": "RETEST"}):
+        still_bad = dict(pfc, **fix)
+        assert not a_plus_qualifies(still_bad), fix
+    room_only = json.loads(json.dumps(pfc))
+    room_only.update(score=72, ext_pct=0.5)
+    assert not a_plus_qualifies(room_only)  # room 1.05R alone blocks
+    room_only["option"]["room_r"] = 1.6
+    assert a_plus_qualifies(room_only)
     assert not a_plus_qualifies(dict(aplus, backtest_shadow=None))
     assert not a_plus_qualifies(dict(aplus, vol_ratio=1.2))
     wide = json.loads(json.dumps(aplus)); wide["option"]["premium_bid"] = 40
