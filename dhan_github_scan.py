@@ -915,7 +915,9 @@ def option_plan(client, info, pick, expiry=None):
             "pcr": round(pcr, 2), "max_pain": min(pain, key=pain.get),
             "call_wall": max(cw, key=lambda x: x[1])[0] if cw else None,
             "put_wall": max(pw, key=lambda x: x[1])[0] if pw else None,
-            "spot": spot, "_chain_snapshot": snap}
+            "spot": spot,
+            "strike_flags": (snap or {}).get("strike_flags") or [],
+            "_chain_snapshot": snap}
     # Room gate (PFC 2026-12-22): R to nearest opposing wall, capped by
     # the 20-day shelf when it still sits ahead of entry. TP1 is 1.5R,
     # so room <1.5R means TP1 sits beyond the wall -- not A+.

@@ -160,6 +160,77 @@ def prefilter_candidate(sym, daily, intra, quote=None, nifty_ch=0.0,
     return out[0]
 
 
+def strike_chain_flags(data, spot, atm, step, lot=None, limit=6):
+    """Strike-level heavy writing/buying flags (SHADOW, watch only).
+
+    Uses Dhan per-strike previous_oi + previous_close_price (day change,
+    available on the first snapshot of the day -- unlike aggregate OI
+    change which needs two snapshots). Classification is the standard
+    price+OI proxy, never proof of who traded:
+      OI up + premium down = writing (CE=resistance, PE=support)
+      OI up + premium up   = buying / long buildup (CE bullish, PE bearish)
+      OI down + premium up = short covering
+      OI down + premium down = long unwinding
+    Material = |OI change| >= max(20 lots, 2% of side OI) and
+    (|OI ch %| >= 20 or share >= 5% of side OI) and volume/OI >= 1.
+    'hidden' = more than 2 strike steps away from ATM.
+    """
+    oc = (data or {}).get("oc") or {}
+    side_tot = {s: sum(_f((v.get(s) or {}).get("oi"))
+                       for v in oc.values()) for s in ("ce", "pe")}
+    flags = []
+    for ks, v in oc.items():
+        k = _f(ks)
+        if not k or not spot or abs(k - spot) / spot > 0.12:
+            continue
+        for side in ("ce", "pe"):
+            r = v.get(side) or {}
+            oi, poi = _f(r.get("oi")), _f(r.get("previous_oi"))
+            vol, ltp = _f(r.get("volume")), _f(r.get("last_price"))
+            pcp = _f(r.get("previous_close_price"))
+            if oi <= 0 or vol <= 0 or not poi:
+                continue
+            d_oi = oi - poi
+            share = abs(d_oi) / side_tot[side] * 100 if side_tot[side] else 0
+            oi_pct = d_oi / poi * 100
+            vol_oi = vol / oi
+            min_abs = max(20 * (lot or 1), 0.02 * side_tot[side])
+            if abs(d_oi) < min_abs or vol_oi < 1:
+                continue
+            if abs(oi_pct) < 20 and share < 5:
+                continue
+            prem_pct = _pct(ltp, pcp) if pcp and ltp else None
+            if prem_pct is None:
+                continue
+            up_oi, up_prem = d_oi > 0, prem_pct > 0
+            if up_oi and not up_prem:
+                cls = "call writing (resistance)" if side == "ce" \
+                    else "put writing (support)"
+                bias = "bearish" if side == "ce" else "bullish"
+            elif up_oi and up_prem:
+                cls = "call buying/long buildup" if side == "ce" \
+                    else "put buying/long buildup"
+                bias = "bullish" if side == "ce" else "bearish"
+            elif not up_oi and up_prem:
+                cls, bias = "short covering", \
+                    ("bullish" if side == "ce" else "bearish")
+            else:
+                cls, bias = "long unwinding", \
+                    ("bearish" if side == "ce" else "bullish")
+            flags.append({
+                "strike": k, "side": side.upper(), "class": cls,
+                "bias": bias, "oi": oi, "prev_oi": poi,
+                "oi_ch": d_oi, "oi_ch_pct": round(oi_pct, 1),
+                "oi_ch_share_side_pct": round(share, 2),
+                "volume": vol, "vol_oi": round(vol_oi, 2),
+                "premium": ltp, "premium_ch_pct": round(prem_pct, 1),
+                "hidden_away_from_atm": bool(
+                    step and abs(k - atm) > 2.01 * step),
+                "alert_allowed": False})
+    flags.sort(key=lambda f: -f["oi_ch_share_side_pct"])
+    return flags[:limit]
+
+
 def chain_snapshot(data, symbol, expiry, ts_iso, lot=None):
     """Compact aggregate snapshot of one Dhan option chain.
 
@@ -228,6 +299,7 @@ def chain_snapshot(data, symbol, expiry, ts_iso, lot=None):
     pw = [x for x in pe_oi if x[0] <= spot]
     snap["call_wall"] = max(cw, key=lambda x: x[1])[0] if cw else None
     snap["put_wall"] = max(pw, key=lambda x: x[1])[0] if pw else None
+    snap["strike_flags"] = strike_chain_flags(data, spot, atm, step, lot)
     return snap
 
 
@@ -266,6 +338,7 @@ def score_accumulation(candidate, snap, history):
                 "call_wall": snap["call_wall"],
                 "put_wall": snap["put_wall"],
                 "snapshot_ts_ist": snap["ts_ist"],
+                "strike_flags": snap.get("strike_flags") or [],
                 "snapshots_seen": len(history) + 1,
                 "atm_contract": snap[f"atm_{own}"]})
     same = [h for h in history if h.get("expiry") == snap["expiry"]]
@@ -491,6 +564,29 @@ def self_test():
     assert gate["stats"]["n"] == 60 and gate["promote_to_live"], gate
     assert not promotion_gate(rows[:10])["promote_to_live"]
     assert evaluate_journal([])["verdict"] == "NO_DATA"
+    # Strike-level flags: heavy call writing + put buying away from ATM.
+    oc = {}
+    for k in (90, 95, 100, 105, 110):
+        oc[f"{k:.6f}"] = {
+            "ce": {"oi": 1000, "previous_oi": 1000, "volume": 100,
+                   "last_price": 2.0, "previous_close_price": 2.0,
+                   "greeks": {"delta": 0.3}},
+            "pe": {"oi": 1000, "previous_oi": 1000, "volume": 100,
+                   "last_price": 2.0, "previous_close_price": 2.0,
+                   "greeks": {"delta": -0.3}}}
+    oc["110.000000"]["ce"].update(
+        oi=3000, previous_oi=1000, volume=6000,
+        last_price=1.0, previous_close_price=2.0)   # call writing
+    oc["90.000000"]["pe"].update(
+        oi=3000, previous_oi=1000, volume=6000,
+        last_price=3.0, previous_close_price=2.0)   # put buying
+    flags = strike_chain_flags({"last_price": 100, "oc": oc},
+                               100, 100, 4, lot=10)
+    by = {(f["strike"], f["side"]): f for f in flags}
+    assert by[(110, "CE")]["class"].startswith("call writing"), flags
+    assert by[(110, "CE")]["hidden_away_from_atm"] is True
+    assert by[(90, "PE")]["class"].startswith("put buying"), flags
+    assert all(f["alert_allowed"] is False for f in flags)
     blob = json.dumps(scored)
     assert "accessToken" not in blob and SHADOW_TAG in blob
     print("option_accumulation self-test PASS: prefilter, baseline cap, "
