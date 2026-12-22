@@ -916,6 +916,15 @@ def option_plan(client, info, pick, expiry=None):
                                      * abs(pick["tp2"] - pick["entry"]), 2),
             "outlay_inr": round(entry_prem * lot),
             "risk_inr_est": round(prem_risk * lot),
+            # Reward preference (Calvin 2026-12-22): show premium
+            # reward/risk; room>=2R = HIGH tier ranked first.
+            "premium_reward_r_tp1": round(
+                delta * abs(pick["tp1"] - pick["entry"]) / prem_risk, 2)
+            if prem_risk else None,
+            "premium_reward_r_tp2": round(
+                delta * abs(pick["tp2"] - pick["entry"]) / prem_risk, 2)
+            if prem_risk else None,
+            "underlying_tp1_r": 1.5, "underlying_tp2_r": 2.5,
             "within_caps": bool(entry_prem * lot <= PREMIUM_CAP
                                 and prem_risk * lot <= RISK_CAP),
             "estimate_note": "delta-linear estimate, gamma/theta ignored; "
@@ -1306,6 +1315,22 @@ def enrich_shortlist(client, near_sorted):
             for r in top]
 
 
+def reward_tier(pick):
+    """Calvin reward preference 2026-12-22 (preference, not a new hard
+    gate): HIGH = room >=2R to wall/shelf (TP2 2.5R underlying by
+    construction, premium TP2 reward shown); STANDARD = room
+    1.5-2R, still A+ but labelled lower-reward and ranked below any
+    HIGH candidate -- taken only if clearly the best/only A+ that
+    scan. Room <1.5R remains hard fail in a_plus_qualifies (PFC).
+    Shadow-tracked in paper journal by tier."""
+    room = (pick.get("option") or {}).get("room_r") or 0
+    if room >= 2.0:
+        return "HIGH"
+    if room >= 1.5:
+        return "STANDARD-LOWER-REWARD"
+    return "LOW-ROOM-FAIL"
+
+
 def a_plus_qualifies(pick):
     """A+ paper gate for best_setup (silent otherwise).
     GitHub simplified score max 75, so A+ is score>=70/75 plus the agreed
@@ -1442,9 +1467,14 @@ def finalize_best(client, result, picks, now_ist, fund_by=None,
     they do not change intraday) + stable alert_key + deduped Telegram.
     alert_key drops the entry price so 5-min refreshes of the same setup
     do not re-alert; entry/premium still update in best_setup."""
+    for p in picks:
+        p["reward_tier"] = reward_tier(p)
     ranked = sorted((p for p in picks if a_plus_qualifies(p)),
-                    key=lambda p: (p.get("backtest_shadow")
-                                   != "BT-SHADOW-MOM", -p["score"]))
+                    key=lambda p: (p["reward_tier"] != "HIGH",
+                                   p.get("backtest_shadow")
+                                   != "BT-SHADOW-MOM", -p["score"],
+                                   -((p.get("option") or {})
+                                     .get("room_r") or 0)))
     for p in picks:
         p["a_plus"] = a_plus_qualifies(p)
     best = ranked[0] if ranked else None
@@ -1780,6 +1810,9 @@ def maybe_telegram(best, now_ist):
            f"{best.get('sector_day_ch_pct')}% vs Nifty "
            f"{best.get('sector_vs_nifty_pct')}% "
            f"({best.get('sector_shadow')}, shadow)\n"
+           f"Reward {best.get('reward_tier') or reward_tier(best)}: "
+           f"premium TP1 {opt.get('premium_reward_r_tp1')}R / TP2 "
+           f"{opt.get('premium_reward_r_tp2')}R vs risk | "
            f"Vol {best['vol_ratio']}x | room "
            f"{opt.get('room_r')}R to wall {opt.get('room_wall')} | "
            f"{best['pressure']} | Data: Dhan API "
@@ -1970,6 +2003,11 @@ def self_test():
     assert not a_plus_qualifies(room_only)  # room 1.05R alone blocks
     room_only["option"]["room_r"] = 1.6
     assert a_plus_qualifies(room_only)
+    # Reward preference: WAAREEENER room 2.0R = HIGH, 1.6R room =
+    # STANDARD lower-reward (still A+, ranked below HIGH), PFC fail.
+    assert reward_tier(aplus) == "HIGH"
+    assert reward_tier(room_only) == "STANDARD-LOWER-REWARD"
+    assert reward_tier(pfc) == "LOW-ROOM-FAIL"
     assert not a_plus_qualifies(dict(aplus, backtest_shadow=None))
     assert not a_plus_qualifies(dict(aplus, vol_ratio=1.2))
     wide = json.loads(json.dumps(aplus)); wide["option"]["premium_bid"] = 40
