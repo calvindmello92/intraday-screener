@@ -88,6 +88,7 @@ from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
 import option_accumulation as oa
+import overnight_buildup as ob
 
 IST = ZoneInfo("Asia/Kolkata")
 DUBAI = ZoneInfo("Asia/Dubai")
@@ -689,6 +690,11 @@ BUNDLE_WEIGHTS = {
     "HIDDEN_SIGNAL": 6, "VOLUME_ANOMALY": 8,
     "PRICE_ABOUT_TO_BREAK": 8, "OI_VOLUME_PREMIUM_RISING": 10,
     "ORDER_BOOK_IMBALANCE": 6,
+    # Overnight buildup (Calvin 2026-12-22): position built day
+    # before at far strikes, held overnight. Display label
+    # SWING OPTIONS WATCH (hold next day) -- separate from
+    # intraday A+ and delivery swing stocks, shadow only.
+    "OVERNIGHT_BUILDUP": 12,
 }
 
 
@@ -948,7 +954,8 @@ def bundle_candidate(sym, daily, intra, quote, nifty_ch):
     return rows
 
 
-def finalize_bundle(bundle, picks, early, sector_data=None, nifty_ch=0.0):
+def finalize_bundle(bundle, picks, early, sector_data=None, nifty_ch=0.0,
+                    overnight=None):
     """Merge pick/accumulation/sector evidence into bundle rows, rank
     segregated: A+ candidate first, then probability score, confluence,
     reward tier. Returns top 15. Shadow rows never alert_allowed."""
@@ -1013,6 +1020,35 @@ def finalize_bundle(bundle, picks, early, sector_data=None, nifty_ch=0.0):
             if "OI_VOLUME_PREMIUM_RISING" not in row["detail"]["hidden_tags"]:
                 row["detail"]["hidden_tags"].append(
                     "OI_VOLUME_PREMIUM_RISING")
+    for o in overnight or []:
+        if (o.get("buildup_score") or 0) < ob.WATCH_SCORE:
+            continue
+        row = by_key.get((o["symbol"], o["direction"]))
+        if row is None:
+            row = {"symbol": o["symbol"], "direction": o["direction"],
+                   "curr": o.get("curr"), "strategies": [],
+                   "confluence_count": 0, "probability_score": 0,
+                   "probability_note": "confluence score, not win %",
+                   "tier": "WATCH_SHADOW", "a_plus": False,
+                   "news_flow": "NOT_CHECKED_IN_SCAN_KAI_CHECKS",
+                   "vol_ratio": o.get("vol_ratio"), "vwap": None,
+                   "gap_pct": None, "ext_pct": None,
+                   "detail": {}, "alert_allowed": False}
+            bundle.append(row)
+            by_key[(o["symbol"], o["direction"])] = row
+        if ob.TAG not in row["strategies"]:
+            row["strategies"].append(ob.TAG)
+        row["overnight_buildup"] = {
+            "display_label": ob.DISPLAY_LABEL,
+            "buildup_score": o.get("buildup_score"),
+            "status": o.get("status"),
+            "hidden_aligned_count": o.get("hidden_aligned_count"),
+            "trigger_level": o.get("trigger_level"),
+            "invalidation_level": o.get("invalidation_level")}
+        # Swing-options watch never promotes tier/alert on its own.
+        if not row.get("a_plus"):
+            row["tier"] = "WATCH_SHADOW"
+            row["alert_allowed"] = False
     for row in bundle:
         sec = SECTOR_MAP.get(row["symbol"])
         data = (sector_data or {}).get(sec) or {}
@@ -1044,6 +1080,45 @@ def finalize_bundle(bundle, picks, early, sector_data=None, nifty_ch=0.0):
     for i, row in enumerate(bundle[:15], 1):
         row["bundle_rank"] = i
     return bundle[:15]
+
+
+def overnight_rows(early):
+    """SWING OPTIONS WATCH rows from early-warning chain snapshots.
+
+    Reuses strike flags already fetched (previous_oi = prev day), so
+    no extra chain calls. EOD snapshot proper runs locally 15:20 IST
+    (overnight_buildup_local.py); intraday rows here are the same
+    detector on the day-so-far footprint. Shadow only.
+    """
+    rows = []
+    for e in early or []:
+        cand = {"symbol": e["symbol"], "direction": e["direction"],
+                "pre_score": min(30.0, (e.get("pre_score") or 0)),
+                "curr": e.get("curr") or e.get("spot") or 0,
+                "pdh": e.get("level") if e["direction"] == "CE" else 0,
+                "pdl": e.get("level") if e["direction"] == "PE" else 0,
+                "day_high": e.get("curr") or 0,
+                "day_low": e.get("curr") or 0,
+                "prev_close": e.get("curr") or 0,
+                "day_ch_pct": e.get("day_ch_pct"),
+                "vol_ratio": e.get("vol_ratio"),
+                "compression_atr": e.get("compression_atr"),
+                "close_loc": e.get("close_loc"),
+                "dist_to_level_pct": e.get("dist_to_level_pct")}
+        if not cand["curr"]:
+            continue
+        # pdh/pdl unknown on opposite side: trigger = level itself.
+        if e["direction"] == "CE":
+            cand["pdl"] = cand["curr"]
+            cand["day_high"] = max(cand["day_high"], e.get("level") or 0)
+        else:
+            cand["pdh"] = cand["curr"]
+            cand["day_low"] = min(cand["day_low"], e.get("level") or 9e18)
+        rows.append(ob.score_buildup(
+            cand, e.get("strike_flags") or [], expiry=e.get("expiry"),
+            snapshot_ts=e.get("snapshot_ts_ist")))
+    rows.sort(key=lambda r: -r["buildup_score"])
+    return rows
 
 
 def evaluate(sym, daily, intra, quote, nifty_ch, now_ist, observe=False):
@@ -1400,6 +1475,7 @@ def base_result(now_ist, status):
             "nifty": None, "sectors": {}, "shortlist": [], "picks": [],
             "best_setup": None, "alert_key": None,
             "early_warning_shadow": [], "bundle": [],
+            "overnight_buildup": [],
             "bundle_meta": {"strategies": sorted(BUNDLE_WEIGHTS),
                             "note": "one scan, separate strategies, "
                                     "segregated+ranked; probability_score "
@@ -2189,11 +2265,14 @@ def main(argv=None):
                 if r["status"] == "BASELINE_ONLY"),
             "note": "shadow/paper only; first snapshot baseline-capped; "
                     "promotion via promotion_gate on fresh journal"})
+        result["overnight_buildup"] = overnight_rows(
+            result["early_warning_shadow"])
         if observe:
             result["shortlist"] = enrich_shortlist(client, near_sorted)
             result["bundle"] = finalize_bundle(
                 bundle, [], result["early_warning_shadow"],
-                sector_data, (nifty or {}).get("day_ch_pct") or 0.0)
+                sector_data, (nifty or {}).get("day_ch_pct") or 0.0,
+                overnight=result["overnight_buildup"])
             picks = []
             print(f"{mode} observe shortlist {len(result['shortlist'])} "
                   f"of {ok_count} scanned")
@@ -2208,7 +2287,8 @@ def main(argv=None):
                           fund_by=fund_by, info_by=info_by)
             result["bundle"] = finalize_bundle(
                 bundle, picks, result["early_warning_shadow"],
-                sector_data, (nifty or {}).get("day_ch_pct") or 0.0)
+                sector_data, (nifty or {}).get("day_ch_pct") or 0.0,
+                overnight=result["overnight_buildup"])
             print(f"{mode} scanned {ok_count}, picks {len(picks)}, "
                   f"status {result['status']}")
         if mode == "full":
@@ -2549,6 +2629,21 @@ def self_test():
     assert "OI_VOLUME_PREMIUM_RISING" in fin_h[0]["strategies"]
     assert fin_h[0]["hidden_signal"] is True
     assert fin_h[0]["tier"] == "WATCH_SHADOW"  # hidden never entry alone
+    assert ob.self_test() == 0
+    fin_o = finalize_bundle([dict(ce_row[0])], [], [], {}, 0.4,
+                            overnight=[{"symbol": "TEST",
+                                        "direction": "CE",
+                                        "buildup_score": 72,
+                                        "status": "STRONG_SWING_OPTIONS_WATCH",
+                                        "hidden_aligned_count": 2,
+                                        "trigger_level": 105,
+                                        "invalidation_level": 99,
+                                        "curr": 104.6, "vol_ratio": 1.8}])
+    assert "OVERNIGHT_BUILDUP" in fin_o[0]["strategies"], fin_o
+    assert fin_o[0]["overnight_buildup"]["display_label"].endswith(
+        "SWING OPTIONS WATCH")
+    assert fin_o[0]["tier"] == "WATCH_SHADOW"  # swing watch never A+
+    assert fin_o[0]["alert_allowed"] is False
     print("self-test PASS: TOTP vector, sanitize, CE/PE retest, "
           "regime block, volume gate, observe, result shape, "
           "full/fast mode decision, state round-trip, sector map/context, "
