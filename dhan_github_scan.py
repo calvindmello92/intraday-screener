@@ -836,6 +836,38 @@ def evaluate(sym, daily, intra, quote, nifty_ch, now_ist, observe=False):
     return picks[0]
 
 
+def money_amounts(opt):
+    """Calvin money line (2026-12-22): ALWAYS show 1-lot investment,
+    loss at SL, TP1 profit, TP2 profit in rupees. Computed from the
+    alert premium entry/SL/TP x lot; delta-estimated premiums mean
+    these are estimates, labelled as such in messages."""
+    try:
+        entry=float(opt.get("premium_entry")); lot=float(opt.get("lot"))
+        sl=float(opt.get("premium_sl_est")); tp1=float(opt.get("premium_tp1_est"))
+        tp2=float(opt.get("premium_tp2_est"))
+    except (TypeError,ValueError):
+        return None
+    if entry<=0 or lot<=0:
+        return None
+    # Round half-up so 19.5 x 175 shows Rs3,413 (Calvin's numbers),
+    # not Python banker's/float Rs3,412.
+    r=lambda x: int(x+0.5+1e-6)
+    return {"investment_inr": r(entry*lot),
+            "loss_inr_est": r((entry-sl)*lot),
+            "tp1_profit_inr_est": r((tp1-entry)*lot),
+            "tp2_profit_inr_est": r((tp2-entry)*lot)}
+
+
+def money_line(opt):
+    m=money_amounts(opt)
+    if not m:
+        return "Money (1 lot): investment/loss/TP profit n/a - verify live premium"
+    return (f"Money (1 lot, est): Investment Rs{m['investment_inr']:,} | "
+            f"If SL loss -Rs{m['loss_inr_est']:,} | "
+            f"TP1 profit +Rs{m['tp1_profit_inr_est']:,} | "
+            f"TP2 profit +Rs{m['tp2_profit_inr_est']:,}")
+
+
 def option_plan(client, info, pick, expiry=None):
     """ATM premium entry/SL/TP estimate + caps from live Dhan chain.
     expiry may come from the fast-mode cache (still >= today) to skip
@@ -915,6 +947,12 @@ def option_plan(client, info, pick, expiry=None):
             "premium_tp2_est": round(entry_prem + delta
                                      * abs(pick["tp2"] - pick["entry"]), 2),
             "outlay_inr": round(entry_prem * lot),
+            "investment_inr": round(entry_prem * lot),
+            "loss_inr_est": round(prem_risk * lot),
+            "tp1_profit_inr_est": round(
+                delta * abs(pick["tp1"] - pick["entry"]) * lot),
+            "tp2_profit_inr_est": round(
+                delta * abs(pick["tp2"] - pick["entry"]) * lot),
             "risk_inr_est": round(prem_risk * lot),
             # Reward preference (Calvin 2026-12-22): show premium
             # reward/risk; room>=2R = HIGH tier ranked first.
@@ -1806,7 +1844,8 @@ def maybe_telegram(best, now_ist):
            f"TP1~{opt.get('premium_tp1_est')} "
            f"TP2~{opt.get('premium_tp2_est')} outlay~Rs"
            f"{opt.get('outlay_inr')} risk~Rs"
-           f"{opt.get('risk_inr_est')}\nSector {best.get('sector')} "
+           f"{opt.get('risk_inr_est')}\n{money_line(opt)}\n"
+           f"Sector {best.get('sector')} "
            f"{best.get('sector_day_ch_pct')}% vs Nifty "
            f"{best.get('sector_vs_nifty_pct')}% "
            f"({best.get('sector_shadow')}, shadow)\n"
@@ -1970,6 +2009,15 @@ def self_test():
                         "strike": 1980, "side": "PE", "room_r": 2.0,
                         "room_wall": 1900, "expiry": "2026-12-29"}}
     assert a_plus_qualifies(aplus)
+    # Calvin money line: WAAREEENER 1 lot investment/loss/TP profits.
+    assert money_amounts(aplus["option"]) == {
+        "investment_inr": 11130, "loss_inr_est": 2450,
+        "tp1_profit_inr_est": 3413, "tp2_profit_inr_est": 5758}, \
+        money_amounts(aplus["option"])
+    assert "Investment Rs11,130" in money_line(aplus["option"])
+    assert "loss -Rs2,450" in money_line(aplus["option"])
+    assert "TP1 profit +Rs3,413" in money_line(aplus["option"])
+    assert "TP2 profit +Rs5,758" in money_line(aplus["option"])
     # News unchecked in GitHub scan: feed candidate, NO Telegram urgent.
     assert not telegram_qualifies(aplus)
     checked = json.loads(json.dumps(aplus))
