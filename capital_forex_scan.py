@@ -14,18 +14,19 @@ so no computer needs to be on daily.
   London-NY session sweep (majors+gold only) setups, then exits.
   Weekend/holiday: crypto only (forex/commodities closed).
   Majors+gold remain the live best-pick tier for Calvin's first 10
-  trades; a qualifying crypto/commodity setup alerts as an urgent
-  CANDIDATE — Capital has no real traded volume, so Kai must
-  cross-check OKX/Yahoo volume + news in chat before any live order.
-- Silent when nothing qualifies. Telegram alert only on a qualifying
-  setup, in the agreed urgent format. News/calendar is NOT checked
-  here (labelled in the alert) — check events before entering.
+  trades; a qualifying crypto/commodity setup is an unchecked
+  CANDIDATE in the JSON feed only — Capital has no real traded
+  volume, so Kai must cross-check OKX/Yahoo volume + news + location
+  in chat before any live order.
+- TELEGRAM HARD-DISABLED (2026-12-28, Calvin flagged repeat unchecked
+  BTC/USD Telegram after SL hit): this GitHub scanner NEVER sends
+  Telegram and never emits an urgent label. It only publishes the
+  JSON feed. Kai-checked alerts mirror to Telegram from Muse chat
+  via telegram_alert.py only. News/calendar is NOT checked here.
 
 Env:
   CAPITAL_ENV        "live" or "demo" (default: demo — set "live"
                      explicitly in the workflow for Calvin's account)
-  TELEGRAM_TOKEN     optional, for alerts
-  TELEGRAM_CHAT_ID   optional, for alerts
   DEDUPE_FILE        optional path (default: capital_alerted.json)
   CACHE_FILE         optional path (default: capital_candle_cache.json)
                      Completed DAY/HOUR_4 candles cached between runs
@@ -586,9 +587,8 @@ def fmt(x):
 
 def alert_text(s, env):
     candidate = s.get("alert_tier") == "candidate"
-    head = ("✅ URGENT CANDIDATE — VOLUME/NEWS CHECK BEFORE ORDER ✅\n"
-            if candidate else
-            "✅ URGENT — TAKE ORDER CHECK NOW ✅\n")
+    head = ("🟡 CANDIDATE — UNCHECKED, KAI VOLUME/NEWS/LOCATION CHECK "
+            "BEFORE ORDER (not an entry)\n")
     vol_line = (
         "Capital volume n/a — Kai must cross-check real volume "
         f"({s.get('okx_symbol') or 'Yahoo futures'} >=1.0x aligned) + news "
@@ -611,24 +611,22 @@ def alert_text(s, env):
 
 
 def send_telegram(msg):
-    token = os.environ.get("TELEGRAM_TOKEN", "")
-    chat = os.environ.get("TELEGRAM_CHAT_ID", "")
-    if not token or not chat:
-        print(msg)
-        print("(TELEGRAM_TOKEN/CHAT_ID not set — printed only)")
-        return
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        data=json.dumps({"chat_id": chat, "text": msg}).encode(),
-        headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        r.read()
+    """HARD-DISABLED 2026-12-28: GitHub scanner must never Telegram.
+
+    Unchecked candidate (news/volume/location not verified here) is
+    printed to the Actions log / published in the JSON feed only.
+    Kai mirrors only fully checked alerts from Muse chat.
+    Returns False always, regardless of TELEGRAM_* env vars.
+    """
+    print(msg)
+    print("(Telegram hard-disabled in GitHub scanner — Kai mirror only)")
+    return False
 
 
 def main():
     ap = argparse.ArgumentParser(description="Capital.com forex scan (read-only)")
     ap.add_argument("--dry-run", action="store_true",
-                    help="print alerts, never send Telegram")
+                    help="print candidate (Telegram is hard-disabled either way)")
     ap.add_argument("--self-test", action="store_true",
                     help="offline synthetic checks and exit")
     ap.add_argument("--epics", default=",".join(EPICS))
@@ -727,18 +725,16 @@ def main():
     # crypto/commodity candidate; within a tier, highest score.
     best_tier = [s for s in setups if s["alert_tier"] == "best"]
     best = max(best_tier or setups, key=lambda s: s["score"])
-    key = (f"{now:%Y-%m-%d}|{best['epic']}|{best['direction']}|"
-           f"{best['kind']}|{best['entry']:.4g}")
+    # No entry price in key: price drift must not re-alert the same
+    # setup (BTC/USD 2026-12-28 re-sent at 48089/48285/48379).
+    key = f"{now:%Y-%m-%d}|{best['epic']}|{best['direction']}|{best['kind']}"
     telegram_sent = False
     if key in seen:
         print("Duplicate setup already alerted — silent.")
     else:
         msg = alert_text(best, env)
-        if args.dry_run:
-            print(msg)
-        else:
-            send_telegram(msg)
-            telegram_sent = True
+        send_telegram(msg)  # hard-disabled: print only, never sends
+        telegram_sent = False
         seen.add(key)
         json.dump(sorted(seen)[-200:], open(dedupe_path, "w"))
     write_result(args.result_file, "setup", pairs, best, now, env,

@@ -74,14 +74,10 @@ BOS_ONLY = "--all-setups" not in sys.argv
 
 
 def send_telegram(msg):
+    # HARD-DISABLED 2026-12-28: scanner never Telegrams (unchecked
+    # candidate). Kai mirrors only fully checked alerts from chat.
     print(msg)
-    if DRY_RUN or not TOKEN or not CHAT_ID:
-        return
-    try:
-        requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                      data={"chat_id": CHAT_ID, "text": msg}, timeout=10)
-    except Exception:
-        pass
+    return False
 
 
 def safe_dl(t, p, i):
